@@ -5,7 +5,8 @@ use std::{
     collections::VecDeque,
     env,
     io::{Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
+    time::Duration,
 };
 
 use crate::{
@@ -83,6 +84,9 @@ pub struct RustFbClientAttachmentConfig {
     pub user: String,
     pub pass: String,
     pub role_name: Option<String>,
+    /// How long opening the socket may take; `None` waits as long as the system does.
+    /// Patched for SpelaionDB (PATCHED.md, 5).
+    pub connect_timeout: Option<Duration>,
 }
 
 /// A Connection to a firebird server
@@ -185,6 +189,7 @@ impl FirebirdClientDbOps for RustFbClient {
                 user,
                 pass,
                 self.charset.clone(),
+                config.connect_timeout,
             )?,
         };
 
@@ -237,6 +242,7 @@ impl FirebirdClientDbOps for RustFbClient {
                 user,
                 pass,
                 self.charset.clone(),
+                config.connect_timeout,
             )?,
         };
 
@@ -365,11 +371,36 @@ impl FirebirdClientDbEvents for RustFbClient {
     }
 }
 
+/// Opens the connection's socket, trying each address `host` names in turn, each within
+/// `timeout` when there is one. Patched for SpelaionDB (PATCHED.md, 5).
+fn open_socket(host: &str, port: u16, timeout: Option<Duration>) -> Result<TcpStream, FbError> {
+    let Some(timeout) = timeout else {
+        return Ok(TcpStream::connect((host, port))?);
+    };
+    let mut last = None;
+    for addr in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(socket) => return Ok(socket),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(match last {
+        Some(e) => e.into(),
+        None => FbError::Other(format!("{host} names no address")),
+    })
+}
+
 fn err_client_not_connected<T>() -> Result<T, FbError> {
     Err("Client not connected to the server, call `attach_database` to connect".into())
 }
 
 impl StmtHandleData {
+    /// The statement's output columns: what the server described each one as
+    /// (`described_*`) and what it is sent as. Patched for SpelaionDB (PATCHED.md, 4).
+    pub fn columns(&self) -> &[XSqlVar] {
+        &self.xsqlda
+    }
+
     /// Whether any output column is a blob. Raw streaming
     /// ([`RustFbClient::stream_raw`]) requires this to be false.
     pub fn has_blob(&self) -> bool {
@@ -378,6 +409,20 @@ impl StmtHandleData {
 }
 
 impl RustFbClient {
+    /// Runs `sql`, a `SET TRANSACTION`, with no transaction, and returns the transaction it
+    /// started: its options are the server's reading of the statement, never the client's.
+    /// Patched for SpelaionDB (PATCHED.md, 7).
+    pub fn start_transaction_sql(
+        &mut self,
+        dialect: Dialect,
+        sql: &str,
+    ) -> Result<TrHandle, FbError> {
+        self.conn
+            .as_mut()
+            .map(|conn| conn.start_transaction_sql(dialect, sql))
+            .unwrap_or_else(err_client_not_connected)
+    }
+
     /// Streaming fetch with no per-row allocation: each row is decoded straight
     /// into a reusable `Vec<RawValue>` (text borrows the read buffer, so there is
     /// no `Vec<Column>` and no `String` per row) and handed to `visit`. The
@@ -406,8 +451,9 @@ impl FirebirdWireConnection {
         user: &str,
         pass: &str,
         charset: Charset,
+        connect_timeout: Option<Duration>,
     ) -> Result<Self, FbError> {
-        let socket = TcpStream::connect((host, port))?;
+        let socket = open_socket(host, port, connect_timeout)?;
         // The wire protocol is request/response with small writes, so Nagle has
         // nothing to coalesce and every statement waits out a delayed ACK
         // (~40ms). Measured against Firebird 2.5: SELECT 1 FROM RDB$DATABASE
@@ -807,6 +853,26 @@ impl FirebirdWireConnection {
         self.read_response()?;
 
         Ok(())
+    }
+
+    /// Runs `sql`, a `SET TRANSACTION`, with no transaction (handle 0): the server starts the
+    /// transaction it describes and answers with its handle. Patched for SpelaionDB
+    /// (PATCHED.md, 7).
+    pub fn start_transaction_sql(
+        &mut self,
+        dialect: Dialect,
+        sql: &str,
+    ) -> Result<TrHandle, FbError> {
+        self.socket
+            .write_all(&exec_immediate(0, dialect as u32, sql, &self.charset)?)?;
+        self.socket.flush()?;
+
+        let resp = self.read_response()?;
+        if resp.handle == 0 {
+            return Err("the statement started no transaction".into());
+        }
+
+        Ok(TrHandle(resp.handle))
     }
 
     /// Execute a sql immediately, without returning rows
@@ -1892,66 +1958,4 @@ mod read_tests {
             resp.len()
         );
     }
-}
-
-#[test]
-#[ignore]
-fn connection_test() {
-    use rsfbclient_core::charset::UTF_8;
-
-    let db_name = "test.fdb";
-    let user = "SYSDBA";
-    let pass = "masterkey";
-
-    let mut conn =
-        FirebirdWireConnection::connect("127.0.0.1", 3050, db_name, user, pass, UTF_8).unwrap();
-
-    let mut db_handle = conn
-        .attach_database(db_name, user, pass, None, Dialect::D3, false)
-        .unwrap();
-
-    let mut tr_handle = conn
-        .begin_transaction(&mut db_handle, TransactionConfiguration::default())
-        .unwrap();
-
-    let (stmt_type, mut stmt_handle) = conn
-        .prepare_statement(
-            &mut db_handle,
-            &mut tr_handle,
-            Dialect::D3,
-            "
-            SELECT
-                1, 'abcdefghij' as tst, rand(), CURRENT_DATE, CURRENT_TIME, CURRENT_TIMESTAMP, -1, -2, -3, -4, -5, 1, 2, 3, 4, 5, 0 as last
-            FROM RDB$DATABASE where 1 = ?
-            ",
-            // "
-            // SELECT cast(1 as bigint), cast('abcdefghij' as varchar(10)) as tst FROM RDB$DATABASE UNION ALL
-            // SELECT cast(2 as bigint), cast('abcdefgh' as varchar(10)) as tst FROM RDB$DATABASE UNION ALL
-            // SELECT cast(3 as bigint), cast('abcdef' as varchar(10)) as tst FROM RDB$DATABASE UNION ALL
-            // SELECT cast(4 as bigint), cast(null as varchar(10)) as tst FROM RDB$DATABASE UNION ALL
-            // SELECT cast(null as bigint), cast('abcd' as varchar(10)) as tst FROM RDB$DATABASE
-            // ",
-        )
-        .unwrap();
-
-    println!("Statement type: {:?}", stmt_type);
-
-    let params = match rsfbclient_core::IntoParams::to_params((1,)) {
-        rsfbclient_core::ParamsType::Positional(params) => params,
-        _ => unreachable!(),
-    };
-
-    conn.execute(&mut tr_handle, &mut stmt_handle, &params)
-        .unwrap();
-
-    loop {
-        let resp = conn.fetch(&mut tr_handle, &mut stmt_handle).unwrap();
-
-        if resp.is_none() {
-            break;
-        }
-        println!("Fetch Resp: {:#?}", resp);
-    }
-
-    std::thread::sleep(std::time::Duration::from_millis(100));
 }

@@ -13,6 +13,13 @@ mod xsqlda;
 
 pub use client::{DbHandle, RustFbClient, RustFbClientAttachmentConfig, StmtHandle, TrHandle};
 pub use raw::RawValue;
+// Patched for SpelaionDB (PATCHED.md, 4): a prepared statement, whose columns it tells.
+pub use client::StmtHandleData;
+// Patched for SpelaionDB (PATCHED.md, 4): what a prepared statement's columns were described as.
+pub use xsqlda::{
+    XSqlVar, SQL_DEC16, SQL_DEC34, SQL_TIMESTAMP_TZ, SQL_TIMESTAMP_TZ_EX, SQL_TIME_TZ,
+    SQL_TIME_TZ_EX,
+};
 
 #[cfg(feature = "fuzz_testing")]
 pub use self::{blr::*, wire::*, xsqlda::*};
