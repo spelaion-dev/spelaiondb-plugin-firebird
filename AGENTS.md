@@ -26,7 +26,7 @@ file says only what is different in this repository.
   the program.
 - `vendor/rsfbclient-rust`: the wire protocol, patched. **Read its `PATCHED.md` before touching
   it or moving its version.** `ci/more-tests.sh` runs its own tests.
-- `testing/compose.yaml` and `ci/services.sh`: Firebird 5.0.3 with its memory capped.
+- `testing/compose.yaml` and `ci/services.sh`: Firebird 5.0.3 in 128 MB.
 
 ## Which client, and what it cannot do
 rsfbclient's pure Rust client: no fbclient library on the user's machine. It speaks the wire
