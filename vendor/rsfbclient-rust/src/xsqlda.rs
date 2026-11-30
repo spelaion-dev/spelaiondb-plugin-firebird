@@ -57,18 +57,69 @@ pub struct XSqlVar {
     /// Column alias. `Arc<str>` (built once here at describe) so cloning it into
     /// every row's `Column` during fetch is a refcount bump, not an allocation.
     pub alias_name: Arc<str>,
+
+    /// Patched for SpelaionDB (PATCHED.md, 1): the type the server described, before
+    /// [`XSqlVar::coerce`] chose what it is sent as. Without the nullable bit.
+    pub described_type: u32,
+
+    /// Patched for SpelaionDB (PATCHED.md, 1): the described sub type (the character set
+    /// of a text column, NUMERIC or DECIMAL, a blob's sub type).
+    pub described_subtype: i16,
+
+    /// Patched for SpelaionDB (PATCHED.md, 1): the described scale.
+    pub described_scale: i16,
+
+    /// Patched for SpelaionDB (PATCHED.md, 1): the described length, in bytes.
+    pub described_length: i16,
 }
 
+/// Firebird 4's types, as `sqlda_pub.h` numbers them. Patched for SpelaionDB (PATCHED.md, 1).
+pub const SQL_TIMESTAMP_TZ_EX: u32 = 32748;
+pub const SQL_TIME_TZ_EX: u32 = 32750;
+pub const SQL_TIMESTAMP_TZ: u32 = 32754;
+pub const SQL_TIME_TZ: u32 = 32756;
+pub const SQL_DEC16: u32 = 32760;
+pub const SQL_DEC34: u32 = 32762;
+
+/// The character set `OCTETS`: bytes, not text. Patched for SpelaionDB (PATCHED.md, 3).
+pub const CS_OCTETS: i16 = 1;
+
 impl XSqlVar {
+    /// Patched for SpelaionDB (PATCHED.md, 3): a text column of the character set
+    /// `OCTETS`, whose values are bytes and are never decoded as text.
+    pub fn is_octets(&self) -> bool {
+        matches!(self.described_type, ibase::SQL_TEXT | ibase::SQL_VARYING)
+            && self.described_subtype & 0xff == CS_OCTETS
+    }
+
+    /// Patched for SpelaionDB (PATCHED.md, 1): asks the server for its own text of the
+    /// value, in at most `len` bytes.
+    fn as_text(&mut self, len: i16) {
+        self.data_length = len;
+        self.scale = 0;
+        self.sqlsubtype = 0;
+        self.sqltype = ibase::SQL_VARYING as i16 + 1;
+    }
+
     /// Coerces the data types of this XSqlVar as necessary
+    ///
+    /// Patched for SpelaionDB (PATCHED.md, 1): a value that has no exact form here is asked
+    /// for as the server's own text, never converted to a double: NUMERIC and DECIMAL,
+    /// DECFLOAT, DATE, TIME and the types with a time zone. What was described is kept in
+    /// the `described_*` fields.
     pub fn coerce(&mut self) -> Result<(), FbError> {
         // Remove nullable type indicator
         let sqltype = self.sqltype & (!1);
         let sqlsubtype = self.sqlsubtype;
 
+        self.described_type = sqltype as u16 as u32;
+        self.described_subtype = self.sqlsubtype;
+        self.described_scale = self.scale;
+        self.described_length = self.data_length;
+
         // var.null_ind = 1;
 
-        match sqltype as u32 {
+        match sqltype as u16 as u32 {
             ibase::SQL_TEXT | ibase::SQL_VARYING => {
                 self.sqltype = ibase::SQL_VARYING as i16 + 1;
             }
@@ -78,23 +129,16 @@ impl XSqlVar {
                 self.sqltype = ibase::SQL_INT128 as i16 + 1;
             }
 
-            ibase::SQL_INT128 => {
-                // NUMERIC/DECIMAL backed by INT128 follows the crate's existing
-                // fixed-point policy and is converted to double by Firebird.
-                self.data_length = mem::size_of::<f64>() as i16;
-                self.scale = 0;
-                self.sqltype = ibase::SQL_DOUBLE as i16 + 1;
-            }
+            // NUMERIC and DECIMAL: 38 digits, a sign and a point at most.
+            ibase::SQL_INT128 => self.as_text(64),
 
             ibase::SQL_SHORT | ibase::SQL_LONG | ibase::SQL_INT64 => {
-                self.data_length = mem::size_of::<i64>() as i16;
-
                 if self.scale == 0 {
+                    self.data_length = mem::size_of::<i64>() as i16;
                     self.sqltype = ibase::SQL_INT64 as i16 + 1;
                 } else {
-                    // Is actually a decimal or numeric value, so coerce as double
-                    self.scale = 0;
-                    self.sqltype = ibase::SQL_DOUBLE as i16 + 1;
+                    // NUMERIC and DECIMAL: 18 digits, a sign and a point at most.
+                    self.as_text(64);
                 }
             }
 
@@ -104,13 +148,25 @@ impl XSqlVar {
                 self.sqltype = ibase::SQL_DOUBLE as i16 + 1;
             }
 
-            ibase::SQL_TIMESTAMP | ibase::SQL_TYPE_DATE | ibase::SQL_TYPE_TIME => {
+            ibase::SQL_TIMESTAMP => {
                 self.data_length = mem::size_of::<ibase::ISC_TIMESTAMP>() as i16;
 
                 self.sqltype = ibase::SQL_TIMESTAMP as i16 + 1;
             }
 
-            ibase::SQL_BLOB if sqlsubtype <= 1 => {
+            // `2024-01-31` and `23:59:59.9999`.
+            ibase::SQL_TYPE_DATE | ibase::SQL_TYPE_TIME => self.as_text(32),
+
+            // 34 digits, an exponent, `NaN`, `-Infinity`…
+            SQL_DEC16 | SQL_DEC34 => self.as_text(64),
+
+            // The time, then the zone's name (`America/Argentina/ComodRivadavia`) or offset.
+            SQL_TIMESTAMP_TZ | SQL_TIMESTAMP_TZ_EX | SQL_TIME_TZ | SQL_TIME_TZ_EX => {
+                self.as_text(128)
+            }
+
+            // Every sub type: 1 is text, every other one is bytes (PATCHED.md, 2).
+            ibase::SQL_BLOB => {
                 self.sqltype = ibase::SQL_BLOB as i16 + 1;
             }
 
@@ -424,24 +480,92 @@ fn err_invalid_xsqlda<T>() -> Result<T, FbError> {
 mod tests {
     use super::*;
 
+    /// Patched for SpelaionDB (PATCHED.md, 1): NUMERIC and DECIMAL, of every width, are the
+    /// server's text; what was described is kept.
     #[test]
-    fn fixed_point_int128_is_requested_as_double() {
-        let mut var = XSqlVar {
-            sqltype: ibase::SQL_INT128 as i16 + 1,
-            scale: -4,
-            sqlsubtype: 2,
+    fn fixed_point_is_requested_as_the_servers_text() {
+        for (sqltype, length) in [
+            (ibase::SQL_SHORT, 2),
+            (ibase::SQL_LONG, 4),
+            (ibase::SQL_INT64, 8),
+            (ibase::SQL_INT128, 16),
+        ] {
+            let mut var = XSqlVar {
+                sqltype: sqltype as i16 + 1,
+                scale: -4,
+                sqlsubtype: 2,
+                data_length: length,
+                ..Default::default()
+            };
+
+            var.coerce().unwrap();
+
+            assert_eq!(var.sqltype, ibase::SQL_VARYING as i16 + 1);
+            assert_eq!(var.scale, 0);
+            assert_eq!(var.sqlsubtype, 0);
+            assert_eq!(var.described_type, sqltype);
+            assert_eq!(var.described_scale, -4);
+            assert_eq!(var.described_subtype, 2);
+            assert_eq!(var.described_length, length);
+
+            let blr = xsqlda_to_blr(&[var]).unwrap();
+            assert_eq!(blr[6], consts::blr::VARYING);
+        }
+    }
+
+    /// Patched for SpelaionDB (PATCHED.md, 1): the types that used to fail, or came back as a
+    /// timestamp, are the server's text.
+    #[test]
+    fn decfloat_zoned_date_and_time_are_the_servers_text() {
+        for sqltype in [
+            SQL_DEC16,
+            SQL_DEC34,
+            SQL_TIMESTAMP_TZ,
+            SQL_TIMESTAMP_TZ_EX,
+            SQL_TIME_TZ,
+            SQL_TIME_TZ_EX,
+            ibase::SQL_TYPE_DATE,
+            ibase::SQL_TYPE_TIME,
+        ] {
+            let mut var = XSqlVar {
+                sqltype: sqltype as i16,
+                ..Default::default()
+            };
+            var.coerce().unwrap();
+            assert_eq!(var.sqltype, ibase::SQL_VARYING as i16 + 1, "{sqltype}");
+            assert_eq!(var.described_type, sqltype);
+            assert!(var.data_length >= 32);
+        }
+    }
+
+    /// Patched for SpelaionDB (PATCHED.md, 2 and 3).
+    #[test]
+    fn every_blob_sub_type_is_read_and_octets_are_bytes() {
+        for subtype in [-1, 0, 1, 2, 7] {
+            let mut var = XSqlVar {
+                sqltype: ibase::SQL_BLOB as i16 + 1,
+                sqlsubtype: subtype,
+                ..Default::default()
+            };
+            var.coerce().unwrap();
+            assert_eq!(var.sqltype, ibase::SQL_BLOB as i16 + 1);
+        }
+        let mut octets = XSqlVar {
+            sqltype: ibase::SQL_TEXT as i16,
+            sqlsubtype: CS_OCTETS,
             data_length: 16,
             ..Default::default()
         };
-
-        var.coerce().unwrap();
-
-        assert_eq!(var.sqltype, ibase::SQL_DOUBLE as i16 + 1);
-        assert_eq!(var.scale, 0);
-        assert_eq!(var.data_length, mem::size_of::<f64>() as i16);
-
-        let blr = xsqlda_to_blr(&[var]).unwrap();
-        assert_eq!(blr[6], consts::blr::DOUBLE);
+        octets.coerce().unwrap();
+        assert!(octets.is_octets());
+        let mut utf8 = XSqlVar {
+            sqltype: ibase::SQL_VARYING as i16,
+            sqlsubtype: 4,
+            data_length: 16,
+            ..Default::default()
+        };
+        utf8.coerce().unwrap();
+        assert!(!utf8.is_octets());
     }
 
     #[test]

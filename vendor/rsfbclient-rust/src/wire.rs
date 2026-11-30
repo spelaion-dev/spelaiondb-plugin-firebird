@@ -888,6 +888,11 @@ impl RowSink for ParsedColumnSink<'_> {
     }
 
     fn text(&mut self, var: &XSqlVar, sqltype: u32, data: Bytes) -> Result<(), FbError> {
+        // Patched for SpelaionDB (PATCHED.md, 3): `OCTETS` is bytes, never decoded.
+        if var.is_octets() {
+            self.push(var, sqltype, SqlType::Binary(data.to_vec()));
+            return Ok(());
+        }
         let text = self.charset.decode(&data[..])?;
         self.push(var, sqltype, SqlType::Text(text));
         Ok(())
@@ -929,7 +934,8 @@ impl RowSink for ParsedColumnSink<'_> {
 
     fn blob(&mut self, var: &XSqlVar, _sqltype: u32, id: BlobId) -> Result<(), FbError> {
         self.out.push(ParsedColumn::Blob {
-            binary: var.sqlsubtype == 0,
+            // Patched for SpelaionDB (PATCHED.md, 2): only sub type 1 is text.
+            binary: var.sqlsubtype != 1,
             id,
             col_name: var.alias_name.clone(),
         });
@@ -957,6 +963,11 @@ impl RowSink for ColumnSink<'_> {
     }
 
     fn text(&mut self, var: &XSqlVar, sqltype: u32, data: Bytes) -> Result<(), FbError> {
+        // Patched for SpelaionDB (PATCHED.md, 3): `OCTETS` is bytes, never decoded.
+        if var.is_octets() {
+            self.push(var, sqltype, SqlType::Binary(data.to_vec()));
+            return Ok(());
+        }
         let text = self.charset.decode(&data[..])?;
         self.push(var, sqltype, SqlType::Text(text));
         Ok(())
@@ -1166,7 +1177,8 @@ fn decode_row<S: RowSink>(
                 }
             }
 
-            ibase::SQL_BLOB if var.sqlsubtype <= 1 => {
+            // Patched for SpelaionDB (PATCHED.md, 2): every sub type.
+            ibase::SQL_BLOB => {
                 let id = resp.get_u64()?;
 
                 if read_null(resp, col_index)? {
@@ -1206,7 +1218,7 @@ pub enum ParsedColumn {
     Complete(Column),
     /// Blobs need more requests to get the actual data
     Blob {
-        /// True if blob type 0
+        /// True unless the blob is text (sub type 1). Patched for SpelaionDB (PATCHED.md, 2).
         binary: bool,
         /// Blob id
         id: BlobId,
