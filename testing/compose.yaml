@@ -1,0 +1,23 @@
+# The tests' server: Firebird 5.0.3 (by digest) on 13050, with a database
+# (/var/lib/firebird/data/spelaion.fdb, UTF8) and a user that owns it (spelaion/spelaion).
+# The server keeps its defaults: Srp256 logins and wire encryption required (Arc4 here).
+# Bounded: 256 MB.
+name: spelaion-plugin-firebird
+
+services:
+  firebird:
+    image: firebirdsql/firebird@sha256:42d7c1adf524236bdb57ba12dcbe6a9d8b2aaea4948fe93cbc2b5ad5d06f5798
+    mem_limit: 256m
+    environment:
+      FIREBIRD_ROOT_PASSWORD: spelaion-root
+      FIREBIRD_USER: spelaion
+      FIREBIRD_PASSWORD: spelaion
+      FIREBIRD_DATABASE: spelaion.fdb
+      FIREBIRD_DATABASE_DEFAULT_CHARSET: UTF8
+    ports:
+      - "127.0.0.1:13050:3050"
+    healthcheck:
+      test: ["CMD-SHELL", "echo 'SELECT 1 FROM RDB$$DATABASE;' | /opt/firebird/bin/isql -q -user spelaion -password spelaion localhost:/var/lib/firebird/data/spelaion.fdb"]
+      interval: 3s
+      timeout: 5s
+      retries: 60

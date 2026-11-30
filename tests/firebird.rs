@@ -1,0 +1,691 @@
+//! The driver against a real Firebird 5 (`ci/services.sh`): the type zoo, transactions, a
+//! read-only connection, statements that return rows in other ways, bound values and the
+//! explorer. **A new type is added to the zoo first.**
+//!
+//! It needs `SPELAION_TEST_FIREBIRD` (`127.0.0.1:13050`). Without it the tests are skipped,
+//! which does not count as tested.
+
+use futures_util::StreamExt;
+use spelaion_driver_api::{
+    ConnectParams, Connection, Driver, DriverError, ExecEvent, ExecOptions, LogicalType,
+    ObjectKind, ResultSchema, SchemaObjectKind, Secret, TransactionState, Value,
+};
+use spelaion_driver_firebird::{FirebirdDriver, SCHEMA};
+
+const DATABASE: &str = "/var/lib/firebird/data/spelaion.fdb";
+
+fn server() -> Option<(String, u16)> {
+    let Ok(addr) = std::env::var("SPELAION_TEST_FIREBIRD") else {
+        eprintln!("SPELAION_TEST_FIREBIRD not set: test skipped");
+        return None;
+    };
+    let (host, port) = addr.rsplit_once(':').expect("host:port");
+    Some((host.to_string(), port.parse().expect("a port")))
+}
+
+async fn connect((host, port): &(String, u16), read_only: bool) -> Box<dyn Connection> {
+    let params = ConnectParams {
+        host: host.clone(),
+        port: *port,
+        user: "spelaion".into(),
+        password: Some(Secret::new("spelaion")),
+        database: DATABASE.into(),
+        read_only,
+        ..Default::default()
+    };
+    FirebirdDriver.connect(&params).await.expect("connects")
+}
+
+/// Firebird refuses two changes of metadata at once from two transactions ("update conflicts
+/// with concurrent update"): the tests take turns.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A name of this test run's own, so runs and tests never meet.
+fn unique(name: &str) -> String {
+    format!("{name}_{}", std::process::id())
+}
+
+/// What one statement gave: its columns, its rows and its count of rows changed.
+struct Outcome {
+    schema: Option<ResultSchema>,
+    rows: Vec<Vec<Value>>,
+    affected: Option<u64>,
+}
+
+async fn try_run(c: &dyn Connection, sql: &str, params: &[&str]) -> Result<Outcome, DriverError> {
+    let opts = ExecOptions {
+        batch_size: 2,
+        ..Default::default()
+    };
+    let mut events = if params.is_empty() {
+        c.execute(sql, &opts).await?
+    } else {
+        c.execute_bound(sql, params.iter().map(|p| p.to_string()).collect(), &opts)
+            .await?
+    };
+    let mut outcome = Outcome {
+        schema: None,
+        rows: Vec::new(),
+        affected: None,
+    };
+    let mut done = false;
+    while let Some(event) = events.next().await {
+        match event? {
+            ExecEvent::Columns(schema) => outcome.schema = Some((*schema).clone()),
+            ExecEvent::Batch(batch) => {
+                let schema = outcome.schema.as_ref().expect("columns before rows");
+                for row in 0..batch.num_rows() {
+                    outcome.rows.push(
+                        (0..batch.num_columns())
+                            .map(|i| {
+                                Value::from_array(
+                                    batch.column(i).as_ref(),
+                                    row,
+                                    schema.columns[i].logical,
+                                )
+                                .expect("a value")
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            ExecEvent::Done { rows_affected } => {
+                outcome.affected = rows_affected;
+                done = true;
+            }
+            other => panic!("{sql}: unexpected {other:?}"),
+        }
+    }
+    assert!(done, "{sql}: no Done");
+    Ok(outcome)
+}
+
+async fn run(c: &dyn Connection, sql: &str) -> Outcome {
+    try_run(c, sql, &[])
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+}
+
+async fn refused(c: &dyn Connection, sql: &str) -> String {
+    match try_run(c, sql, &[]).await {
+        Ok(_) => panic!("{sql}: ran"),
+        Err(e) => e.to_string(),
+    }
+}
+
+async fn count(c: &dyn Connection, table: &str) -> String {
+    text(&run(c, &format!("SELECT COUNT(*) FROM {table}")).await.rows[0][0])
+}
+
+fn text(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Every type, read back exactly: its logical type, how Firebird names it, and its value.
+#[tokio::test]
+async fn the_type_zoo_comes_back_exactly() {
+    let _turn = TURN.lock().await;
+    let Some(server) = server() else { return };
+    let c = connect(&server, false).await;
+    let table = unique("ZOO");
+    run(
+        c.as_ref(),
+        &format!(
+            "RECREATE TABLE {table} (\
+             S SMALLINT, I INTEGER, B BIGINT, H INT128, \
+             N18 NUMERIC(18,2), N4 NUMERIC(4,1), D9 DECIMAL(9,3), N38 NUMERIC(38,4), \
+             F FLOAT, DP DOUBLE PRECISION, DF16 DECFLOAT(16), DF34 DECFLOAT(34), \
+             DT DATE, TM TIME, TS TIMESTAMP, \
+             TMZ TIME WITH TIME ZONE, TSZ TIMESTAMP WITH TIME ZONE, BO BOOLEAN, \
+             C CHAR(5), V VARCHAR(20), O CHAR(4) CHARACTER SET OCTETS, \
+             BT BLOB SUB_TYPE TEXT, BB BLOB SUB_TYPE BINARY, BU BLOB SUB_TYPE -1)"
+        ),
+    )
+    .await;
+    let inserted = run(
+        c.as_ref(),
+        &format!(
+            "INSERT INTO {table} VALUES (\
+             -32768, 2147483647, 9223372036854775807, -170141183460469231731687303715884105728, \
+             1234567890123456.78, -999.9, 123456.789, 1234567890123456789012345678901234.5678, \
+             1.5, 0.1, 1234567890123456, -1.234567890123456789012345678901234E-6143, \
+             DATE '0001-01-01', TIME '23:59:59.9999', TIMESTAMP '2024-02-29 12:34:56.7891', \
+             TIME '10:00:00 Europe/Madrid', TIMESTAMP '2024-07-01 10:00:00.1234 America/Argentina/ComodRivadavia', TRUE, \
+             'ab', 'ñandú 漢字 🙂', x'00FF10A0', \
+             'a long text', x'DEADBEEF', x'0102')"
+        ),
+    )
+    .await;
+    assert_eq!(inserted.affected, Some(1));
+    run(
+        c.as_ref(),
+        &format!("INSERT INTO {table} (S) VALUES (NULL)"),
+    )
+    .await;
+
+    let read = run(
+        c.as_ref(),
+        &format!("SELECT * FROM {table} ORDER BY S NULLS LAST"),
+    )
+    .await;
+    let schema = read.schema.expect("columns");
+    let expected: [(&str, LogicalType, &str, &str); 24] = [
+        ("S", LogicalType::Int, "SMALLINT", "-32768"),
+        ("I", LogicalType::Int, "INTEGER", "2147483647"),
+        ("B", LogicalType::Int, "BIGINT", "9223372036854775807"),
+        (
+            "H",
+            LogicalType::Decimal,
+            "INT128",
+            "-170141183460469231731687303715884105728",
+        ),
+        (
+            "N18",
+            LogicalType::Decimal,
+            "NUMERIC(18,2)",
+            "1234567890123456.78",
+        ),
+        ("N4", LogicalType::Decimal, "NUMERIC(4,1)", "-999.9"),
+        ("D9", LogicalType::Decimal, "DECIMAL(9,3)", "123456.789"),
+        (
+            "N38",
+            LogicalType::Decimal,
+            "NUMERIC(38,4)",
+            "1234567890123456789012345678901234.5678",
+        ),
+        ("F", LogicalType::Float, "FLOAT", "1.5"),
+        ("DP", LogicalType::Float, "DOUBLE PRECISION", "0.1"),
+        (
+            "DF16",
+            LogicalType::Native,
+            "DECFLOAT(16)",
+            "1234567890123456",
+        ),
+        (
+            "DF34",
+            LogicalType::Native,
+            "DECFLOAT(34)",
+            "-1.234567890123456789012345678901234E-6143",
+        ),
+        ("DT", LogicalType::Date, "DATE", "0001-01-01"),
+        ("TM", LogicalType::Time, "TIME", "23:59:59.9999"),
+        (
+            "TS",
+            LogicalType::Timestamp,
+            "TIMESTAMP",
+            "2024-02-29 12:34:56.7891",
+        ),
+        (
+            "TMZ",
+            LogicalType::Native,
+            "TIME WITH TIME ZONE",
+            "10:00:00.0000 Europe/Madrid",
+        ),
+        (
+            "TSZ",
+            LogicalType::Native,
+            "TIMESTAMP WITH TIME ZONE",
+            "2024-07-01 10:00:00.1234 America/Argentina/ComodRivadavia",
+        ),
+        ("BO", LogicalType::Bool, "BOOLEAN", "true"),
+        ("C", LogicalType::Text, "CHAR(5)", "ab   "),
+        ("V", LogicalType::Text, "VARCHAR(20)", "ñandú 漢字 🙂"),
+        (
+            "O",
+            LogicalType::Bytes,
+            "CHAR(4) CHARACTER SET OCTETS",
+            "\\x00ff10a0",
+        ),
+        ("BT", LogicalType::Text, "BLOB SUB_TYPE TEXT", "a long text"),
+        (
+            "BB",
+            LogicalType::Bytes,
+            "BLOB SUB_TYPE BINARY",
+            "\\xdeadbeef",
+        ),
+        ("BU", LogicalType::Bytes, "BLOB SUB_TYPE -1", "\\x0102"),
+    ];
+    assert_eq!(schema.columns.len(), expected.len());
+    for (i, (name, logical, native, value)) in expected.iter().enumerate() {
+        let column = &schema.columns[i];
+        assert_eq!(column.name, *name);
+        assert_eq!(column.logical, *logical, "{name}");
+        assert_eq!(column.native_type, *native, "{name}");
+        let origin = column.origin.as_ref().expect("a table column");
+        assert_eq!(
+            (origin.table.as_str(), origin.column.as_str()),
+            (table.as_str(), *name)
+        );
+        assert_eq!(text(&read.rows[0][i]), *value, "{name}");
+        // The second row is all NULL past its first column, whatever the type.
+        if i > 0 {
+            assert_eq!(read.rows[1][i], Value::Null, "{name}");
+        }
+    }
+
+    // An expression has no table column to come from.
+    let expression = run(c.as_ref(), "SELECT 1 + 1 AS TWO FROM RDB$DATABASE").await;
+    let column = &expression.schema.unwrap().columns[0];
+    assert_eq!(
+        (column.name.as_str(), column.origin.is_none()),
+        ("TWO", true)
+    );
+    run(c.as_ref(), &format!("DROP TABLE {table}")).await;
+}
+
+/// `SET TRANSACTION` opens a transaction that `COMMIT` and `ROLLBACK` end; with none open,
+/// each statement commits on its own, and a failed one changes nothing.
+#[tokio::test]
+async fn transactions_are_the_users_and_statements_commit_on_their_own() {
+    let _turn = TURN.lock().await;
+    let Some(server) = server() else { return };
+    let c = connect(&server, false).await;
+    let table = unique("TX");
+    run(
+        c.as_ref(),
+        &format!("RECREATE TABLE {table} (ID INTEGER NOT NULL)"),
+    )
+    .await;
+
+    assert_eq!(c.transaction_state().await.unwrap(), TransactionState::Idle);
+    run(c.as_ref(), "SET TRANSACTION").await;
+    assert_eq!(c.transaction_state().await.unwrap(), TransactionState::Open);
+    let again = refused(c.as_ref(), "SET TRANSACTION").await;
+    assert!(again.contains("open already"), "{again}");
+    run(c.as_ref(), &format!("INSERT INTO {table} VALUES (1)")).await;
+    run(c.as_ref(), "SAVEPOINT A").await;
+    run(c.as_ref(), &format!("INSERT INTO {table} VALUES (2)")).await;
+    // A savepoint's rollback keeps the transaction and the work before it.
+    run(c.as_ref(), "ROLLBACK TO SAVEPOINT A").await;
+    assert_eq!(c.transaction_state().await.unwrap(), TransactionState::Open);
+    assert_eq!(count(c.as_ref(), &table).await, "1");
+    run(c.as_ref(), "ROLLBACK").await;
+    assert_eq!(c.transaction_state().await.unwrap(), TransactionState::Idle);
+    assert_eq!(count(c.as_ref(), &table).await, "0");
+
+    run(c.as_ref(), "SET TRANSACTION ISOLATION LEVEL SNAPSHOT").await;
+    run(c.as_ref(), &format!("INSERT INTO {table} VALUES (3)")).await;
+    run(c.as_ref(), "COMMIT RETAIN").await;
+    assert_eq!(c.transaction_state().await.unwrap(), TransactionState::Open);
+    run(c.as_ref(), &format!("INSERT INTO {table} VALUES (4)")).await;
+    run(c.as_ref(), "COMMIT WORK").await;
+    assert_eq!(c.transaction_state().await.unwrap(), TransactionState::Idle);
+    assert_eq!(count(c.as_ref(), &table).await, "2");
+
+    // Nothing open: a COMMIT has nothing to end, and each statement is its own transaction.
+    run(c.as_ref(), "COMMIT").await;
+    run(c.as_ref(), &format!("INSERT INTO {table} VALUES (5)")).await;
+    let failed = refused(c.as_ref(), &format!("INSERT INTO {table} VALUES (NULL)")).await;
+    assert!(failed.contains("ID"), "{failed}");
+    assert_eq!(count(c.as_ref(), &table).await, "3");
+
+    // A change of metadata that fails at commit is an error, never a statement done.
+    let procedure = unique("TXP");
+    run(
+        c.as_ref(),
+        &format!("CREATE OR ALTER PROCEDURE {procedure} AS BEGIN DELETE FROM {table}; END"),
+    )
+    .await;
+    let in_use = refused(c.as_ref(), &format!("DROP TABLE {table}")).await;
+    assert!(in_use.to_lowercase().contains("metadata"), "{in_use}");
+    run(c.as_ref(), &format!("DROP PROCEDURE {procedure}")).await;
+    // The procedure this session compiled keeps the table in use while the session lives.
+    drop(c);
+    let c = connect(&server, false).await;
+    run(c.as_ref(), &format!("DROP TABLE {table}")).await;
+
+    // The server's own SQLCODE and message.
+    match try_run(c.as_ref(), "SELECT * FROM NO_SUCH_TABLE_ANYWHERE", &[]).await {
+        Err(DriverError::Database { code, message, .. }) => {
+            assert_eq!(code.as_deref(), Some("-204"));
+            assert!(message.contains("NO_SUCH_TABLE_ANYWHERE"), "{message}");
+        }
+        other => panic!("{:?}", other.map(|o| o.rows)),
+    }
+}
+
+/// On a read-only connection every transaction is read-only: the server refuses writes,
+/// and a `SET TRANSACTION` the server would make writable is rolled back and refused.
+#[tokio::test]
+async fn a_read_only_connection_has_only_read_only_transactions() {
+    let _turn = TURN.lock().await;
+    let Some(server) = server() else { return };
+    let writer = connect(&server, false).await;
+    let table = unique("RO");
+    let sequence = unique("ROS");
+    let procedure = unique("ROP");
+    run(
+        writer.as_ref(),
+        &format!("RECREATE TABLE {table} (ID INTEGER)"),
+    )
+    .await;
+    run(writer.as_ref(), &format!("INSERT INTO {table} VALUES (0)")).await;
+    run(writer.as_ref(), &format!("RECREATE SEQUENCE {sequence}")).await;
+    run(
+        writer.as_ref(),
+        &format!(
+            "CREATE OR ALTER PROCEDURE {procedure} AS BEGIN \
+             IN AUTONOMOUS TRANSACTION DO INSERT INTO {table} VALUES (1); END"
+        ),
+    )
+    .await;
+
+    let reader = connect(&server, true).await;
+    let r = reader.as_ref();
+    for write in [
+        format!("INSERT INTO {table} VALUES (1)"),
+        format!("UPDATE {table} SET ID = 2"),
+        format!("DELETE FROM {table}"),
+        format!("CREATE TABLE {table}_X (ID INTEGER)"),
+        // An autonomous transaction is as read-only as the one it runs in.
+        format!("EXECUTE PROCEDURE {procedure}"),
+    ] {
+        let message = refused(r, &write).await;
+        assert!(
+            message.contains("read-only transaction"),
+            "{write}: {message}"
+        );
+    }
+    for writable in ["SET TRANSACTION", "SET TRANSACTION READ WRITE"] {
+        let message = refused(r, writable).await;
+        assert!(
+            message.contains("this connection is read-only"),
+            "{message}"
+        );
+        assert_eq!(r.transaction_state().await.unwrap(), TransactionState::Idle);
+    }
+    run(r, "SET TRANSACTION READ ONLY").await;
+    assert_eq!(r.transaction_state().await.unwrap(), TransactionState::Open);
+    let read_only = run(
+        r,
+        "SELECT MON$READ_ONLY FROM MON$TRANSACTIONS WHERE MON$TRANSACTION_ID = CURRENT_TRANSACTION",
+    )
+    .await;
+    assert_eq!(text(&read_only.rows[0][0]), "1");
+    run(r, "ROLLBACK").await;
+
+    // What a read-only transaction still changes, which SpelaionDB's classification has to
+    // refuse for agents: a sequence moves on.
+    let next = run(
+        r,
+        &format!("SELECT NEXT VALUE FOR {sequence} FROM RDB$DATABASE"),
+    )
+    .await;
+    assert_eq!(text(&next.rows[0][0]), "1");
+    let gen_id = run(
+        r,
+        &format!("SELECT GEN_ID({sequence}, 1) FROM RDB$DATABASE"),
+    )
+    .await;
+    assert_eq!(text(&gen_id.rows[0][0]), "2");
+
+    // A session that read the table keeps it in use until it ends.
+    drop(reader);
+    drop(writer);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let writer = connect(&server, false).await;
+    run(writer.as_ref(), &format!("DROP PROCEDURE {procedure}")).await;
+    run(writer.as_ref(), &format!("DROP SEQUENCE {sequence}")).await;
+    run(writer.as_ref(), &format!("DROP TABLE {table}")).await;
+}
+
+/// `RETURNING`, `EXECUTE PROCEDURE` and `EXECUTE BLOCK` return their rows; bound values are
+/// the server's to convert.
+#[tokio::test]
+async fn returning_procedures_blocks_and_bound_values() {
+    let _turn = TURN.lock().await;
+    let Some(server) = server() else { return };
+    let c = connect(&server, false).await;
+    let table = unique("RET");
+    let procedure = unique("RETP");
+    run(
+        c.as_ref(),
+        &format!(
+            "RECREATE TABLE {table} (ID INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, \
+             NAME VARCHAR(20), AMOUNT NUMERIC(18,2))"
+        ),
+    )
+    .await;
+    let returned = run(
+        c.as_ref(),
+        &format!("INSERT INTO {table} (NAME) VALUES ('a') RETURNING ID, NAME"),
+    )
+    .await;
+    assert_eq!(
+        returned
+            .rows
+            .iter()
+            .map(|r| r.iter().map(text).collect())
+            .collect::<Vec<Vec<_>>>(),
+        [["1", "a"]]
+    );
+
+    let bound = try_run(
+        c.as_ref(),
+        &format!("INSERT INTO {table} (NAME, AMOUNT) VALUES (?, ?)"),
+        &["b", "12345678901234.56"],
+    )
+    .await
+    .unwrap();
+    assert_eq!(bound.affected, Some(1));
+    let read = try_run(
+        c.as_ref(),
+        &format!("SELECT AMOUNT FROM {table} WHERE NAME = ?"),
+        &["b"],
+    )
+    .await
+    .unwrap();
+    assert_eq!(text(&read.rows[0][0]), "12345678901234.56");
+
+    let block = run(
+        c.as_ref(),
+        "EXECUTE BLOCK RETURNS (N INTEGER) AS BEGIN N = 1; SUSPEND; N = 2; SUSPEND; N = 3; SUSPEND; END",
+    )
+    .await;
+    // Three rows, in batches of two.
+    assert_eq!(
+        block.rows.iter().map(|r| text(&r[0])).collect::<Vec<_>>(),
+        ["1", "2", "3"]
+    );
+
+    run(
+        c.as_ref(),
+        &format!(
+            "CREATE OR ALTER PROCEDURE {procedure} (X INTEGER) RETURNS (Y INTEGER) AS \
+             BEGIN Y = X * 2; END"
+        ),
+    )
+    .await;
+    let executed = run(c.as_ref(), &format!("EXECUTE PROCEDURE {procedure}(21)")).await;
+    assert_eq!(text(&executed.rows[0][0]), "42");
+
+    let updated = run(
+        c.as_ref(),
+        &format!("UPDATE {table} SET NAME = NAME || '!'"),
+    )
+    .await;
+    assert_eq!(updated.affected, Some(2));
+    run(c.as_ref(), &format!("DROP PROCEDURE {procedure}")).await;
+    run(c.as_ref(), &format!("DROP TABLE {table}")).await;
+    assert!(c.server_version().await.unwrap().starts_with("Firebird 5."));
+}
+
+/// The explorer: relations, their columns, keys, indexes and checks, what references a
+/// table, and the rest of the database.
+#[tokio::test]
+async fn the_explorer_reads_the_catalog() {
+    let _turn = TURN.lock().await;
+    let Some(server) = server() else { return };
+    let c = connect(&server, false).await;
+    let parent = unique("PARENT");
+    let child = unique("CHILD");
+    let view = unique("V");
+    let sequence = unique("SEQ");
+    let domain = unique("DOM");
+    let trigger = unique("TRG");
+    let procedure = unique("PRC");
+    for ddl in [
+        format!("CREATE DOMAIN {domain} AS VARCHAR(10) DEFAULT 'x' NOT NULL"),
+        format!(
+            "CREATE TABLE {parent} (ID INTEGER NOT NULL, CODE {domain}, \
+             CONSTRAINT {parent}_PK PRIMARY KEY (ID), CONSTRAINT {parent}_UQ UNIQUE (CODE))"
+        ),
+        format!(
+            "CREATE TABLE {child} (ID BIGINT GENERATED BY DEFAULT AS IDENTITY, \
+             PARENT_ID INTEGER, \"Mixed Case\" NUMERIC(9,2) DEFAULT 0, \
+             CONSTRAINT {child}_FK FOREIGN KEY (PARENT_ID) REFERENCES {parent} (ID), \
+             CONSTRAINT {child}_CK CHECK (\"Mixed Case\" >= 0))"
+        ),
+        format!("CREATE DESCENDING INDEX {child}_IX ON {child} (PARENT_ID)"),
+        format!("COMMENT ON TABLE {parent} IS 'the parents'"),
+        format!("CREATE VIEW {view} AS SELECT ID FROM {parent}"),
+        format!("CREATE SEQUENCE {sequence}"),
+        format!("CREATE TRIGGER {trigger} FOR {child} BEFORE INSERT AS BEGIN END"),
+        format!("CREATE PROCEDURE {procedure} AS BEGIN END"),
+    ] {
+        run(c.as_ref(), &ddl).await;
+    }
+
+    assert_eq!(c.list_schemas().await.unwrap()[0].name, SCHEMA);
+    let objects = c.list_objects(SCHEMA).await.unwrap();
+    let kind = |name: &str| objects.iter().find(|o| o.name == name).map(|o| o.kind);
+    assert_eq!(kind(&parent), Some(ObjectKind::Table));
+    assert_eq!(kind(&view), Some(ObjectKind::View));
+    assert!(objects.iter().all(|o| !o.name.starts_with("RDB$")));
+    assert_eq!(
+        objects
+            .iter()
+            .find(|o| o.name == parent)
+            .unwrap()
+            .comment
+            .as_deref(),
+        Some("the parents")
+    );
+
+    let table = c.describe_table(SCHEMA, &child).await.unwrap();
+    let columns: Vec<(&str, &str, bool, Option<&str>)> = table
+        .columns
+        .iter()
+        .map(|c| {
+            (
+                c.name.as_str(),
+                c.native_type.as_str(),
+                c.nullable,
+                c.default.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        columns,
+        [
+            (
+                "ID",
+                "BIGINT",
+                false,
+                Some("GENERATED BY DEFAULT AS IDENTITY")
+            ),
+            ("PARENT_ID", "INTEGER", true, None),
+            ("Mixed Case", "NUMERIC(9,2)", true, Some("0")),
+        ]
+    );
+    assert_eq!(table.foreign_keys.len(), 1);
+    let fk = &table.foreign_keys[0];
+    assert_eq!(
+        (
+            fk.columns.as_slice(),
+            fk.referenced_table.as_str(),
+            fk.referenced_columns.as_slice()
+        ),
+        (
+            &["PARENT_ID".to_string()][..],
+            parent.as_str(),
+            &["ID".to_string()][..]
+        )
+    );
+    let check = table
+        .constraints
+        .iter()
+        .find(|c| c.name.as_deref() == Some(&format!("{child}_CK")))
+        .expect("the check");
+    assert_eq!(check.definition, "CHECK (\"Mixed Case\" >= 0)");
+    let index = table
+        .indexes
+        .iter()
+        .find(|i| i.name == format!("{child}_IX"))
+        .expect("the index");
+    assert_eq!(
+        index.definition,
+        format!("CREATE DESCENDING INDEX {child}_IX ON {child} (PARENT_ID)")
+    );
+
+    let parent_table = c.describe_table(SCHEMA, &parent).await.unwrap();
+    assert_eq!(parent_table.primary_key, ["ID"]);
+    let code = &parent_table.columns[1];
+    assert_eq!(
+        (
+            code.native_type.as_str(),
+            code.nullable,
+            code.default.as_deref()
+        ),
+        ("VARCHAR(10)", false, Some("'x'"))
+    );
+    assert!(parent_table.indexes.iter().any(|i| i.primary));
+
+    let referencing = c.list_referencing_keys(SCHEMA, &parent).await.unwrap();
+    assert_eq!(referencing.len(), 1);
+    assert_eq!(referencing[0].table, child);
+
+    let all = c.list_columns(SCHEMA).await.unwrap();
+    assert!(
+        all.iter()
+            .any(|col| col.table == child && col.name == "Mixed Case")
+    );
+
+    let others = c.list_schema_objects(SCHEMA).await.unwrap();
+    let find = |name: &str| others.iter().find(|o| o.name == name);
+    assert_eq!(find(&sequence).unwrap().kind, SchemaObjectKind::Sequence);
+    assert_eq!(find(&domain).unwrap().kind, SchemaObjectKind::Domain);
+    assert_eq!(find(&procedure).unwrap().kind, SchemaObjectKind::Procedure);
+    let trigger_object = find(&trigger).unwrap();
+    assert_eq!(
+        (trigger_object.kind, trigger_object.detail.as_deref()),
+        (SchemaObjectKind::Trigger, Some(child.as_str()))
+    );
+
+    for ddl in [
+        format!("DROP PROCEDURE {procedure}"),
+        format!("DROP TRIGGER {trigger}"),
+        format!("DROP SEQUENCE {sequence}"),
+        format!("DROP VIEW {view}"),
+        format!("DROP TABLE {child}"),
+        format!("DROP TABLE {parent}"),
+        format!("DROP DOMAIN {domain}"),
+    ] {
+        run(c.as_ref(), &ddl).await;
+    }
+}
+
+/// What the client cannot do is said when connecting.
+#[tokio::test]
+async fn a_wrong_login_says_why() {
+    let _turn = TURN.lock().await;
+    let Some((host, port)) = server() else { return };
+    let params = ConnectParams {
+        host,
+        port,
+        user: "spelaion".into(),
+        password: Some(Secret::new("not the password")),
+        database: DATABASE.into(),
+        ..Default::default()
+    };
+    let error = FirebirdDriver
+        .connect(&params)
+        .await
+        .err()
+        .expect("refused");
+    assert!(matches!(error, DriverError::Connection(_)), "{error}");
+    assert!(!error.to_string().contains("not the password"));
+}

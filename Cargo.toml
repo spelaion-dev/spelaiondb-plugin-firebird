@@ -1,38 +1,46 @@
 [package]
-# Rename: spelaiondb-plugin-<engine>. It is also the program's name, which is what SpelaionDB's
-# plugins.toml pins.
-name = "spelaiondb-plugin-example"
-description = "A made-up engine for SpelaionDB, served as a plugin: what a plugin's repository starts from"
+# The program's name, which is what SpelaionDB's plugins.toml pins.
+name = "spelaiondb-plugin-firebird"
+description = "Firebird for SpelaionDB: the engine's driver, served as a plugin"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/spelaion-dev/spelaiondb-plugin-template"
+repository = "https://github.com/spelaion-dev/spelaiondb-plugin-firebird"
 publish = false
 
 [lib]
-name = "spelaion_driver_example"
+name = "spelaion_driver_firebird"
 
 [[bin]]
-name = "spelaiondb-plugin-example"
-path = "src/bin/spelaiondb-plugin-example.rs"
+name = "spelaiondb-plugin-firebird"
+path = "src/bin/spelaiondb-plugin-firebird.rs"
 
-# The contract, the engines' dialects and the plugin's side of the protocol come from
-# SpelaionDB's repository, by tag (ADR-042): they are one workspace there, so one tag pins
-# them together. Moving the tag is how a plugin follows a protocol change.
+# The contract and the plugin's side of the protocol come from SpelaionDB's repository, by tag
+# (ADR-042): they are one workspace there, so one tag pins them together. Moving the tag is how
+# this plugin follows a protocol change.
 [dependencies]
-spelaion-driver-api = { git = "https://github.com/spelaion-dev/spelaiondb", tag = "plugin-sdk-v0.1.1" }
-spelaion-plugin-sdk = { git = "https://github.com/spelaion-dev/spelaiondb", tag = "plugin-sdk-v0.1.1" }
-# A driver that writes names into its catalog queries takes its engine's quoting from here:
-# spelaion-dialect = { git = "https://github.com/spelaion-dev/spelaiondb", tag = "plugin-sdk-v0.1.1" }
+spelaion-driver-api = { git = "https://github.com/spelaion-dev/spelaiondb", tag = "plugin-sdk-v0.5.0" }
+spelaion-plugin-sdk = { git = "https://github.com/spelaion-dev/spelaiondb", tag = "plugin-sdk-v0.5.0" }
 # The same Arrow as SpelaionDB's: batches cross the two unchanged.
 arrow = { version = "60", default-features = false, features = ["ipc"] }
 async-trait = "0.1"
+chrono = { version = "0.4", default-features = false }
 futures-util = "0.3"
+# Firebird's wire protocol in pure Rust: no fbclient library on the user's machine. Pinned
+# exactly and patched (vendor/rsfbclient-rust/PATCHED.md); moved on purpose, with this
+# plugin's tests as the gate.
+rsfbclient-core = "=0.29.0"
+rsfbclient-rust = "=0.29.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 
 [dev-dependencies]
 # The conformance set every plugin runs against its own program (tests/conformance.rs).
-spelaion-plugin-host = { git = "https://github.com/spelaion-dev/spelaiondb", tag = "plugin-sdk-v0.1.1" }
+spelaion-plugin-host = { git = "https://github.com/spelaion-dev/spelaiondb", tag = "plugin-sdk-v0.5.0" }
+
+# rsfbclient-rust as this repository patched it: read vendor/rsfbclient-rust/PATCHED.md before
+# upgrading.
+[patch.crates-io]
+rsfbclient-rust = { path = "vendor/rsfbclient-rust" }
 
 [lints.rust]
 unsafe_code = "forbid"
