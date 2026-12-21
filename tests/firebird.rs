@@ -1,9 +1,12 @@
 //! The driver against a real Firebird 5 (`ci/services.sh`): the type zoo, transactions, a
-//! read-only connection, statements that return rows in other ways, bound values and the
-//! explorer. **A new type is added to the zoo first.**
+//! read-only connection, statements that return rows in other ways, bound values, the
+//! explorer and cancelling. **A new type is added to the zoo first.**
 //!
-//! It needs `SPELAION_TEST_FIREBIRD` (`127.0.0.1:13050`). Without it the tests are skipped,
-//! which does not count as tested.
+//! It needs `SPELAION_TEST_FIREBIRD` (`127.0.0.1:13050`, wire encryption on). Without it the
+//! tests are skipped, which does not count as tested. Logging in and cancelling are tried with
+//! wire encryption off too, on `SPELAION_TEST_FIREBIRD_PLAIN` (`127.0.0.1:13051`).
+
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use spelaion_driver_api::{
@@ -21,6 +24,25 @@ fn server() -> Option<(String, u16)> {
     };
     let (host, port) = addr.rsplit_once(':').expect("host:port");
     Some((host.to_string(), port.parse().expect("a port")))
+}
+
+/// The servers logging in and cancelling are tried on: wire encryption on (Arc4) and off.
+/// The first is required as `server()` is; the second only when its variable is set.
+fn every_server() -> Vec<(&'static str, (String, u16))> {
+    let mut servers = Vec::new();
+    for (label, var) in [
+        ("Arc4", "SPELAION_TEST_FIREBIRD"),
+        ("plain", "SPELAION_TEST_FIREBIRD_PLAIN"),
+    ] {
+        match std::env::var(var) {
+            Ok(addr) => {
+                let (host, port) = addr.rsplit_once(':').expect("host:port");
+                servers.push((label, (host.to_string(), port.parse().expect("a port"))));
+            }
+            Err(_) => eprintln!("{var} not set: the {label} server is skipped"),
+        }
+    }
+    servers
 }
 
 async fn connect((host, port): &(String, u16), read_only: bool) -> Box<dyn Connection> {
@@ -688,4 +710,271 @@ async fn a_wrong_login_says_why() {
         .expect("refused");
     assert!(matches!(error, DriverError::Connection(_)), "{error}");
     assert!(!error.to_string().contains("not the password"));
+}
+
+/// A server whose wire is not encrypted (`WireCrypt = Disabled`) has the client log in
+/// during the attach: the user's name is uppercased there too, as the server keeps it.
+#[tokio::test]
+async fn a_server_with_wire_encryption_disabled_logs_in() {
+    let Ok(addr) = std::env::var("SPELAION_TEST_FIREBIRD_PLAIN") else {
+        eprintln!("SPELAION_TEST_FIREBIRD_PLAIN not set: test skipped");
+        return;
+    };
+    let (host, port) = addr.rsplit_once(':').expect("host:port");
+    let server = (host.to_string(), port.parse().expect("a port"));
+    let c = connect(&server, false).await;
+    assert_eq!(count(c.as_ref(), "RDB$DATABASE").await, "1");
+    let params = ConnectParams {
+        host: server.0.clone(),
+        port: server.1,
+        user: "spelaion".into(),
+        password: Some(Secret::new("not the password")),
+        database: DATABASE.into(),
+        ..Default::default()
+    };
+    let error = FirebirdDriver
+        .connect(&params)
+        .await
+        .err()
+        .expect("refused");
+    assert!(matches!(error, DriverError::Connection(_)), "{error}");
+}
+
+/// Runs for minutes unless it is cancelled: about 10^9 rows (RDB$FIELDS has about 180).
+const SLOW: &str = "SELECT COUNT(*) FROM RDB$FIELDS a CROSS JOIN RDB$FIELDS b \
+     CROSS JOIN RDB$FIELDS c CROSS JOIN RDB$FIELDS d";
+
+/// How a statement ended: done, or the error it ended with.
+async fn ending(c: &dyn Connection, sql: &str) -> Result<(), DriverError> {
+    let mut events = c.execute(sql, &ExecOptions::default()).await?;
+    while let Some(event) = events.next().await {
+        if let ExecEvent::Done { .. } = event? {
+            return Ok(());
+        }
+    }
+    panic!("{sql}: no Done and no error");
+}
+
+/// The error a statement's events ended with, if any.
+async fn last_error(events: &mut spelaion_driver_api::EventStream) -> Option<DriverError> {
+    let mut last = None;
+    while let Some(event) = events.next().await {
+        if let Err(e) = event {
+            last = Some(e);
+        }
+    }
+    last
+}
+
+/// Starts `sql`, cancels it after `after`, and says how it ended and when.
+async fn cancelled_after(
+    c: &dyn Connection,
+    sql: &str,
+    after: Duration,
+) -> (Result<(), DriverError>, Duration) {
+    let started = Instant::now();
+    let cancel = c.cancel_handle();
+    let (ended, cancelled) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(30), ending(c, sql)),
+        async {
+            tokio::time::sleep(after).await;
+            cancel.cancel().await
+        }
+    );
+    cancelled.expect("the cancel is answered");
+    let ended = ended.unwrap_or_else(|_| panic!("{sql}: went on running after the cancel"));
+    (ended, started.elapsed())
+}
+
+/// The transactions the session has open on the server, besides the one the query runs in.
+async fn others_open(c: &dyn Connection) -> String {
+    let open = run(
+        c,
+        "SELECT COUNT(*) - 1 FROM MON$TRANSACTIONS WHERE MON$ATTACHMENT_ID = CURRENT_CONNECTION",
+    )
+    .await;
+    text(&open.rows[0][0])
+}
+
+/// A long statement stops on cancel, with wire encryption on and off, and the connection goes
+/// on: in a transaction of its own (rolled back, nothing left open) and in the user's (which
+/// stays open, with what ran before it).
+#[tokio::test]
+async fn a_long_statement_stops_on_cancel_and_the_connection_goes_on() {
+    let _turn = TURN.lock().await;
+    let servers = every_server();
+    if servers.is_empty() {
+        return;
+    }
+    for (label, server) in servers {
+        let c = connect(&server, false).await;
+        assert!(c.capabilities().cancel, "{label}");
+
+        let (ended, took) = cancelled_after(c.as_ref(), SLOW, Duration::from_millis(500)).await;
+        assert!(
+            matches!(ended, Err(DriverError::Cancelled)),
+            "{label}: {ended:?}"
+        );
+        assert!(
+            took < Duration::from_secs(10),
+            "{label}: stopped after {took:?}"
+        );
+        assert!(!c.is_closed(), "{label}");
+        assert_eq!(
+            c.transaction_state().await.unwrap(),
+            TransactionState::Idle,
+            "{label}"
+        );
+        assert_eq!(count(c.as_ref(), "RDB$DATABASE").await, "1", "{label}");
+        assert_eq!(others_open(c.as_ref()).await, "0", "{label}");
+
+        // A write that is cancelled half-way: undone, and its transaction rolled back.
+        let table = unique("CANCEL");
+        run(
+            c.as_ref(),
+            &format!("RECREATE TABLE {table} (ID INTEGER NOT NULL, N BIGINT)"),
+        )
+        .await;
+        run(
+            c.as_ref(),
+            &format!("INSERT INTO {table} SELECT ROW_NUMBER() OVER (), 0 FROM RDB$FIELDS a CROSS JOIN RDB$FIELDS b"),
+        )
+        .await;
+        let slow_update = format!(
+            "UPDATE {table} SET N = (SELECT COUNT(*) FROM RDB$FIELDS a CROSS JOIN RDB$FIELDS b)"
+        );
+        let (ended, _) =
+            cancelled_after(c.as_ref(), &slow_update, Duration::from_millis(500)).await;
+        assert!(
+            matches!(ended, Err(DriverError::Cancelled)),
+            "{label}: {ended:?}"
+        );
+        assert_eq!(others_open(c.as_ref()).await, "0", "{label}");
+        let changed = run(
+            c.as_ref(),
+            &format!("SELECT COUNT(*) FROM {table} WHERE N <> 0"),
+        )
+        .await;
+        assert_eq!(text(&changed.rows[0][0]), "0", "{label}");
+
+        // In the user's transaction: the statement is undone, the transaction and what ran
+        // before it stay.
+        run(c.as_ref(), "SET TRANSACTION").await;
+        run(c.as_ref(), &format!("INSERT INTO {table} VALUES (-1, 1)")).await;
+        let (ended, _) =
+            cancelled_after(c.as_ref(), &slow_update, Duration::from_millis(500)).await;
+        assert!(
+            matches!(ended, Err(DriverError::Cancelled)),
+            "{label}: {ended:?}"
+        );
+        assert_eq!(
+            c.transaction_state().await.unwrap(),
+            TransactionState::Open,
+            "{label}"
+        );
+        let changed = run(
+            c.as_ref(),
+            &format!("SELECT COUNT(*) FROM {table} WHERE N <> 0"),
+        )
+        .await;
+        assert_eq!(text(&changed.rows[0][0]), "1", "{label}");
+        run(c.as_ref(), "COMMIT").await;
+        assert_eq!(
+            c.transaction_state().await.unwrap(),
+            TransactionState::Idle,
+            "{label}"
+        );
+        let kept = run(
+            c.as_ref(),
+            &format!("SELECT COUNT(*) FROM {table} WHERE ID = -1"),
+        )
+        .await;
+        assert_eq!(text(&kept.rows[0][0]), "1", "{label}");
+
+        // Nothing holds the table: no statement or transaction was left behind.
+        run(c.as_ref(), &format!("DROP TABLE {table}")).await;
+    }
+}
+
+/// A cancel stops what was sent before it, queued or running, and never what is sent after
+/// it: not when nothing runs, and not when it reaches the server as a statement ends, which
+/// Firebird would otherwise keep for the attachment's next call.
+#[tokio::test]
+async fn a_cancel_never_reaches_what_is_sent_after_it() {
+    let _turn = TURN.lock().await;
+    let servers = every_server();
+    if servers.is_empty() {
+        return;
+    }
+    for (label, server) in servers {
+        let c = connect(&server, false).await;
+        let cancel = c.cancel_handle();
+
+        // Nothing runs.
+        cancel.cancel().await.unwrap();
+        assert_eq!(count(c.as_ref(), "RDB$DATABASE").await, "1", "{label}");
+
+        // One running and one queued behind it: both were sent before the cancel.
+        let opts = ExecOptions::default();
+        let mut running = c.execute(SLOW, &opts).await.unwrap();
+        let mut queued = c
+            .execute("SELECT 1 FROM RDB$DATABASE", &opts)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel().await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(30), last_error(&mut running))
+            .await
+            .expect("the running statement stops");
+        assert!(
+            matches!(first, Some(DriverError::Cancelled)),
+            "{label}: {first:?}"
+        );
+        let second = last_error(&mut queued).await;
+        assert!(
+            matches!(second, Some(DriverError::Cancelled)),
+            "{label}: {second:?}"
+        );
+        assert_eq!(count(c.as_ref(), "RDB$DATABASE").await, "1", "{label}");
+
+        // A cancel that reaches the server while the rollback of many changes ends, round
+        // after round: the statement after it always runs. Each round has a table of its own:
+        // the versions a rolled back update leaves make the next update of the same rows slow.
+        let table = unique("KEPT");
+        for round in 0..3u64 {
+            run(
+                c.as_ref(),
+                &format!("RECREATE TABLE {table} (ID INTEGER NOT NULL, N INTEGER)"),
+            )
+            .await;
+            run(
+                c.as_ref(),
+                &format!(
+                    "INSERT INTO {table} SELECT 0, 0 FROM RDB$FIELDS a CROSS JOIN RDB$FIELDS b"
+                ),
+            )
+            .await;
+            run(c.as_ref(), "SET TRANSACTION").await;
+            run(c.as_ref(), &format!("UPDATE {table} SET N = N + 1")).await;
+            let (ended, _) =
+                cancelled_after(c.as_ref(), "ROLLBACK", Duration::from_millis(round % 3)).await;
+            // The cancel may stop the rollback or come too late for it: either is right.
+            match ended {
+                Ok(()) => {}
+                Err(DriverError::Cancelled) => {
+                    run(c.as_ref(), "ROLLBACK").await;
+                }
+                Err(other) => panic!("{label}, round {round}: {other}"),
+            }
+            assert_eq!(
+                c.transaction_state().await.unwrap(),
+                TransactionState::Idle,
+                "{label}"
+            );
+            let next = try_run(c.as_ref(), "SELECT 1 FROM RDB$DATABASE", &[]).await;
+            assert!(next.is_ok(), "{label}, round {round}: {:?}", next.err());
+        }
+        assert_eq!(others_open(c.as_ref()).await, "0", "{label}");
+        run(c.as_ref(), &format!("DROP TABLE {table}")).await;
+    }
 }

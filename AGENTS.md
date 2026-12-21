@@ -20,23 +20,29 @@ file says only what is different in this repository.
   DATE, TIME and the zoned types come as the server's own text.
 - `src/introspect.rs`: the explorer, from the `RDB$` system tables.
 - `src/bin/spelaiondb-plugin-firebird.rs`: the program.
-- `tests/firebird.rs`: the type zoo, transactions, a read-only connection and the explorer
-  against a real server. **A new type is added there first.** `tests/conformance.rs`:
-  SpelaionDB's conformance set (its cancel check skipped), and `plugin.toml` checked against
-  the program.
+- `tests/firebird.rs`: the type zoo, transactions, a read-only connection, the explorer and
+  cancelling against a real server. **A new type is added there first.**
+  `tests/conformance.rs`: SpelaionDB's conformance set, and `plugin.toml` checked against the
+  program.
 - `vendor/rsfbclient-rust`: the wire protocol, patched. **Read its `PATCHED.md` before touching
   it or moving its version.** `ci/more-tests.sh` runs its own tests.
-- `testing/compose.yaml` and `ci/services.sh`: Firebird 5.0.3 in 128 MB.
+- `testing/compose.yaml` and `ci/services.sh`: Firebird 5.0.3 in 128 MB, twice: with the
+  server's default wire encryption (13050) and with it disabled (13051).
 
 ## Which client, and what it cannot do
 rsfbclient's pure Rust client: no fbclient library on the user's machine. It speaks the wire
 protocol's versions 10 to 13 (Firebird 3's), which Firebird 3, 4 and 5 accept, logs in with
 Srp256 or Srp, and encrypts with Arc4 when the server asks (the server's `WireCryptPlugin`
 must list Arc4: Firebird 5's default does).
-- **A running statement cannot be cancelled yet.** The client never sends `op_cancel`, which has
-  to reach the socket while another call is blocked reading it; with Arc4 on, the cipher of the
-  writing half would have to be shared behind a lock. Until a patch does that the plugin says
-  `cancel: false`, and its own transactions wait at most `LOCK_TIMEOUT` seconds for a lock.
+- **Cancel** is the patched client's `op_cancel` (`PATCHED.md`, 8), with the contract's
+  `thread_cancel` (as in the Oracle plugin): it stops what was sent before it, queued or
+  running, and never what is sent after it. The server acts on cancels only while a statement's
+  or a query's own calls run, and drops them before freeing the statement and ending the
+  transaction the plugin started for it (`fb_cancel_disable`): Firebird stops a rollback a
+  cancel lands on, leaving its transaction open, and can keep a cancel that arrives as a call
+  ends for the attachment's next call. `tests/firebird.rs` checks both, with the wire encrypted
+  and not. The plugin's own transactions still wait at most `LOCK_TIMEOUT` seconds for a lock;
+  a cancel stops the wait too.
 - **No TLS**: Firebird has none. `require`, `verify-ca` and `verify-full` are refused; a tunnel
   is the way to TLS. No client certificate and no login as the operating system's user.
 - **Firebird 3 or later**: the catalog queries read `RDB$IDENTITY_TYPE` and `RDB$FUNCTIONS`.
@@ -105,9 +111,9 @@ identifier in the pull request's description, never in a commit subject.
 
 ## Before calling something done
 - `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`.
-- The tests against a real server (without the variable they are skipped, and that does **not**
-  count as tested): `ci/services.sh`, then `SPELAION_TEST_FIREBIRD=127.0.0.1:13050 cargo test`,
-  and `ci/more-tests.sh`.
+- The tests against a real server (without the variables they are skipped, and that does
+  **not** count as tested): `ci/services.sh`, then `SPELAION_TEST_FIREBIRD=127.0.0.1:13050
+  SPELAION_TEST_FIREBIRD_PLAIN=127.0.0.1:13051 cargo test`, and `ci/more-tests.sh`.
 - `cargo deny check` if dependencies change.
 - A change to how values are laid out is checked against SpelaionDB too: build this program
   and run SpelaionDB's tests through it (`SPELAION_DEV_PLUGIN_FIREBIRD=<this program>` with a

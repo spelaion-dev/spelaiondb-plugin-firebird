@@ -14,19 +14,28 @@
 //! On a read-only connection every transaction is read-only: those the plugin starts are, and
 //! one a `SET TRANSACTION` starts is read back from `MON$TRANSACTIONS` and rolled back, with
 //! an error, if the server made it writable.
+//!
+//! A cancel (`op_cancel`, `thread_cancel` in `lib.rs`) reaches a statement only while its own
+//! calls run: the server is told to act on cancels when they start ([`Session::allow_cancel`])
+//! and to drop them before what follows ([`Session::hold_cancel`]): freeing the statement and
+//! ending the transaction the plugin started for it. Firebird stops a rollback that a cancel
+//! lands on, leaving its transaction open, and can keep a cancel that arrives as a call ends
+//! for the attachment's next call: holding them between statements prevents both.
 
+use rsfbclient_core::ibase::{fb_cancel_disable, fb_cancel_enable};
 use rsfbclient_core::{
     Dialect, FbError, FirebirdClientSqlOps, FreeStmtOp, SqlType, StmtType, TrDataAccessMode,
     TrIsolationLevel, TrLockResolution, TrOp, TrRecordVersion, TransactionConfiguration,
 };
 use rsfbclient_rust::{DbHandle, RustFbClient, TrHandle};
+use spelaion_driver_api::thread_cancel::Work;
 use spelaion_driver_api::{DriverError, ExecEvent, Result, TransactionState};
 use tokio::sync::mpsc;
 
 use crate::types::{Batch, schema};
 
 /// How long a statement in a transaction of its own waits for a row another transaction has
-/// locked, in seconds. A running statement cannot be cancelled yet, so it never waits forever.
+/// locked, in seconds. A cancel also stops the wait.
 pub(crate) const LOCK_TIMEOUT: u32 = 30;
 
 /// Whether the transaction a `SET TRANSACTION` started is read-only, as the server says.
@@ -51,12 +60,24 @@ impl Transaction {
     }
 }
 
+/// Whether the server acts on a cancel that reaches the attachment now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cancels {
+    /// The server speaks a protocol older than 12, which has no `op_cancel`.
+    Unsupported,
+    /// It acts on them: one of the plugin's calls for a statement or a query runs.
+    Allowed,
+    /// It drops them (`fb_cancel_disable`), and forgot any it kept.
+    Held,
+}
+
 /// The attachment and what lives on it: the session's thread owns it.
 pub(crate) struct Session {
     pub(crate) client: RustFbClient,
     pub(crate) db: DbHandle,
     pub(crate) transaction: Transaction,
     pub(crate) read_only: bool,
+    pub(crate) cancels: Cancels,
 }
 
 /// Where a statement's events go. A send that fails means nobody reads any more: the
@@ -64,6 +85,31 @@ pub(crate) struct Session {
 pub(crate) type Events = mpsc::Sender<Result<ExecEvent>>;
 
 impl Session {
+    /// Has the server act on cancels: the calls of a statement or a query follow.
+    pub(crate) fn allow_cancel(&mut self) {
+        match self.cancels {
+            Cancels::Held => {
+                // A failed write is a lost connection, which the next call reports.
+                let _ = self.client.cancel_operation(fb_cancel_enable);
+                self.cancels = Cancels::Allowed;
+            }
+            Cancels::Allowed | Cancels::Unsupported => {}
+        }
+    }
+
+    /// Has the server drop cancels, and forget one it kept: what follows (freeing a
+    /// statement, ending a transaction) must not stop half-way, and the next statement must
+    /// not meet a cancel meant for this one.
+    pub(crate) fn hold_cancel(&mut self) {
+        match self.cancels {
+            Cancels::Allowed => {
+                let _ = self.client.cancel_operation(fb_cancel_disable);
+                self.cancels = Cancels::Held;
+            }
+            Cancels::Held | Cancels::Unsupported => {}
+        }
+    }
+
     /// The settings of a transaction the plugin starts.
     fn own_transaction(&self) -> TransactionConfiguration {
         TransactionConfiguration {
@@ -95,14 +141,22 @@ impl Session {
     /// The rows of a query the plugin wrote (the explorer's, the server's version), with
     /// `params` bound in order, in a read-only transaction of its own: never the user's.
     pub(crate) fn query(&mut self, sql: &str, params: Vec<String>) -> Result<Vec<Vec<SqlType>>> {
+        self.allow_cancel();
         let config = TransactionConfiguration {
             data_access: TrDataAccessMode::ReadOnly,
             ..self.own_transaction()
         };
-        let mut tr = self
+        let begun = self
             .client
             .begin_transaction(&mut self.db, config)
-            .map_err(map_error)?;
+            .map_err(map_error);
+        let mut tr = match begun {
+            Ok(tr) => tr,
+            Err(e) => {
+                self.hold_cancel();
+                return Err(e);
+            }
+        };
         let result = (|| {
             let (_, mut stmt) =
                 self.client
@@ -118,47 +172,71 @@ impl Session {
                     }
                     Ok(rows)
                 });
+            self.hold_cancel();
             drop_statement(&mut self.client, &mut stmt);
             rows
         })()
         .map_err(map_error);
+        self.hold_cancel();
         if !result.as_ref().is_err_and(is_lost) {
             let _ = self.client.transaction_operation(&mut tr, TrOp::Commit);
         }
         result
     }
 
-    /// Runs `sql` with `params` bound in order and sends its events.
+    /// Runs `sql` with `params` bound in order and sends its events. `work` is the
+    /// statement's place in `thread_cancel`: a cancel that reached it is checked between the
+    /// calls where the server would not see it.
     pub(crate) fn execute(
         &mut self,
         sql: &str,
         params: Vec<String>,
         batch_size: usize,
         events: &Events,
+        work: &Work,
     ) -> Result<()> {
-        let (tr, own) = match self.transaction {
-            Transaction::Open(tr) => (tr, false),
-            Transaction::Idle => (self.begin()?, true),
-        };
-        let result = match self.run(tr, own, sql, params, batch_size, events) {
-            // The statement's own transaction is committed before it is said to be done: a
-            // change of metadata can still fail there.
-            Ok(Ran::Statement(done)) if own => self.end(tr, true).map(|()| done),
-            Ok(Ran::Statement(done)) => Ok(done),
-            // A `SET TRANSACTION`, `COMMIT` or `ROLLBACK` ended it already.
-            Ok(Ran::Control) => Ok(None),
-            Err(e) => {
-                if own && !is_lost(&e) {
-                    let _ = self.end(tr, false);
+        self.allow_cancel();
+        let ran = match self.transaction {
+            Transaction::Open(tr) => self
+                .run(tr, false, sql, params, batch_size, events, work)
+                .map(|ran| (tr, false, ran)),
+            Transaction::Idle => self.begin().and_then(|tr| {
+                match self.run(tr, true, sql, params, batch_size, events, work) {
+                    Ok(ran) => Ok((tr, true, ran)),
+                    Err(e) => {
+                        self.hold_cancel();
+                        if !is_lost(&e) {
+                            let _ = self.end(tr, false);
+                        }
+                        Err(e)
+                    }
                 }
-                Err(e)
-            }
+            }),
         };
-        let rows_affected = result?;
+        // The statement's own calls are over: what follows is not stopped half-way.
+        self.hold_cancel();
+        let rows_affected = match ran? {
+            // The statement's own transaction is committed before it is said to be done: a
+            // change of metadata can still fail there, and the transaction is then rolled
+            // back.
+            (tr, true, Ran::Statement(done)) => match self.end(tr, true) {
+                Ok(()) => done,
+                Err(e) => {
+                    if !is_lost(&e) {
+                        let _ = self.end(tr, false);
+                    }
+                    return Err(e);
+                }
+            },
+            (_, false, Ran::Statement(done)) => done,
+            // A `SET TRANSACTION`, `COMMIT` or `ROLLBACK` ended it already.
+            (_, _, Ran::Control) => None,
+        };
         let _ = events.blocking_send(Ok(ExecEvent::Done { rows_affected }));
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         mut tr: TrHandle,
@@ -167,6 +245,7 @@ impl Session {
         params: Vec<String>,
         batch_size: usize,
         events: &Events,
+        work: &Work,
     ) -> Result<Ran> {
         let (kind, mut stmt) = self
             .client
@@ -181,15 +260,18 @@ impl Session {
                 drop_statement(&mut self.client, &mut stmt);
                 return self.finish(tr, own, kind, sql).map(|()| Ran::Control);
             }
-            _ => self.statement(tr, kind, &mut stmt, params, batch_size, events),
+            _ => self.statement(tr, kind, &mut stmt, params, batch_size, events, work),
         };
+        self.hold_cancel();
         drop_statement(&mut self.client, &mut stmt);
         outcome.map(Ran::Statement)
     }
 
     /// A statement that is neither transaction control nor a `SET TRANSACTION`: its columns
     /// and rows are sent, and its count of rows changed returned. A send that fails means
-    /// nobody reads any more: it stops there.
+    /// nobody reads any more: it stops there. So does a cancel that reached it while it
+    /// waited for a reader, before its next fetch.
+    #[allow(clippy::too_many_arguments)]
     fn statement(
         &mut self,
         mut tr: TrHandle,
@@ -198,7 +280,9 @@ impl Session {
         params: Vec<String>,
         batch_size: usize,
         events: &Events,
+        work: &Work,
     ) -> Result<Option<u64>> {
+        work.check()?;
         let params: Vec<SqlType> = params.into_iter().map(SqlType::Text).collect();
         if stmt.columns().is_empty() {
             let affected = self
@@ -236,11 +320,11 @@ impl Session {
         {
             return Ok(None);
         }
-        while let Some(row) = self
-            .client
-            .fetch(&mut self.db, &mut tr, stmt)
-            .map_err(map_error)?
-        {
+        while let Some(row) = work.check().and_then(|()| {
+            self.client
+                .fetch(&mut self.db, &mut tr, stmt)
+                .map_err(map_error)
+        })? {
             batch.push(row)?;
             if batch.rows() >= batch_size
                 && events
@@ -278,6 +362,7 @@ impl Session {
             match self.is_read_only(started) {
                 Ok(true) => {}
                 Ok(false) => {
+                    self.hold_cancel();
                     let _ = self
                         .client
                         .transaction_operation(&mut started, TrOp::Rollback);
@@ -290,6 +375,7 @@ impl Session {
                     });
                 }
                 Err(e) => {
+                    self.hold_cancel();
                     let _ = self
                         .client
                         .transaction_operation(&mut started, TrOp::Rollback);
@@ -408,9 +494,12 @@ fn drop_statement(client: &mut RustFbClient, stmt: &mut rsfbclient_rust::StmtHan
     let _ = client.free_statement(stmt, FreeStmtOp::Drop);
 }
 
-/// The client's error as the contract's: the server's own SQLCODE and message, and a lost
-/// connection as a lost connection.
+/// The client's error as the contract's: the server's own SQLCODE and message, a call a
+/// cancel stopped as cancelled, and a lost connection as a lost connection.
 pub(crate) fn map_error(e: FbError) -> DriverError {
+    if rsfbclient_rust::is_cancelled(&e) {
+        return DriverError::Cancelled;
+    }
     match e {
         FbError::Sql { msg, code } => DriverError::Database {
             code: Some(code.to_string()),

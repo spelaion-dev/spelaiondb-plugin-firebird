@@ -19,7 +19,8 @@ jobs:
   ci:
     uses: spelaion-dev/spelaiondb-plugin-template/.github/workflows/plugin-ci.yml@c0d8acc38a620dd38efe553c68fe071590fa29a3
     with:
-      # Where ci/services.sh put Firebird. On Windows there is none: the tests that need it are
-      # skipped there, saying so.
+      # Where ci/services.sh put Firebird: wire encryption on, and off. On Windows there is
+      # none: the tests that need it are skipped there, saying so.
       test-env: |
         SPELAION_TEST_FIREBIRD=127.0.0.1:13050
+        SPELAION_TEST_FIREBIRD_PLAIN=127.0.0.1:13051

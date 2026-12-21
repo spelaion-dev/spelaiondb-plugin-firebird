@@ -1,7 +1,7 @@
 //! The conformance set of SpelaionDB's plugin protocol, run against this plugin's own program
 //! (ADR-042): it starts, speaks the protocol's version, opens sessions, returns results in the
-//! order the contract says, fails without hanging and ends when its input closes. A running
-//! Firebird statement cannot be cancelled yet, so the set's cancel check is skipped.
+//! order the contract says, fails without hanging, stops a long statement on cancel and ends
+//! when its input closes.
 //!
 //! It needs the test server (`ci/services.sh`, `SPELAION_TEST_FIREBIRD=127.0.0.1:13050`).
 //! Without the variable it is skipped, which does not count as tested.
@@ -32,7 +32,12 @@ async fn the_plugin_conforms_on_firebird() {
         params,
         one_row: "SELECT 1 FROM RDB$DATABASE".into(),
         refused: "SELECT * FROM A_TABLE_THAT_IS_NOT_THERE".into(),
-        slow: None,
+        // About 10^9 rows: minutes unless it is cancelled (RDB$FIELDS has about 180).
+        slow: Some(
+            "SELECT COUNT(*) FROM RDB$FIELDS a CROSS JOIN RDB$FIELDS b \
+             CROSS JOIN RDB$FIELDS c CROSS JOIN RDB$FIELDS d"
+                .into(),
+        ),
     })
     .await;
 }
