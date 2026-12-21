@@ -7,12 +7,17 @@ mod consts;
 mod events;
 mod raw;
 mod srp;
+mod stream;
 mod util;
 mod wire;
 mod xsqlda;
 
 pub use client::{DbHandle, RustFbClient, RustFbClientAttachmentConfig, StmtHandle, TrHandle};
 pub use raw::RawValue;
+// Patched for SpelaionDB (PATCHED.md, 8): whether a call was stopped by a cancel.
+pub use stream::is_cancelled;
+// Patched for SpelaionDB (PATCHED.md, 8): what sends `op_cancel` from another thread.
+pub use stream::CancelSender;
 // Patched for SpelaionDB (PATCHED.md, 4): a prepared statement, whose columns it tells.
 pub use client::StmtHandleData;
 // Patched for SpelaionDB (PATCHED.md, 4): what a prepared statement's columns were described as.
