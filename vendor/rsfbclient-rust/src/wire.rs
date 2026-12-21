@@ -298,6 +298,9 @@ fn build_dpb(
                 data: AuthPluginType::plugin_list().into_bytes().into(),
             });
 
+            // Patched for SpelaionDB (PATCHED.md, 10): the proof is of the user's name as the
+            // server keeps it, uppercased unless quoted, as the login over op_cont_auth does.
+            let user = &crate::client::normalize_user(user);
             let proof = {
                 match auth.kind {
                     AuthPluginType::Srp => {
