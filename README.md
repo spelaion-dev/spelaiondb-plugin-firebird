@@ -12,7 +12,8 @@ this by hand, it comes with SpelaionDB.
   version 1.4. Experimental until SpelaionDB 1.0.
 - **Engine:** `firebird`, Firebird 3, 4 and 5, through rsfbclient's pure Rust client (patched:
   `vendor/rsfbclient-rust/PATCHED.md`). No fbclient library is needed.
-- **Not yet:** cancelling a running statement. TLS is not Firebird's: use an SSH tunnel.
+- **Cancel:** a running statement stops on cancel, with the wire encrypted or not. TLS is not
+  Firebird's: use an SSH tunnel.
 - **License:** Apache-2.0. The vendored client is MIT (`vendor/rsfbclient-rust/LICENSE`).
 
 ## Working on it
@@ -21,16 +22,17 @@ this by hand, it comes with SpelaionDB.
 ci/services.sh
 ```
 
-starts the test server (Firebird 5 in Docker), and
+starts the test servers (Firebird 5 in Docker, one with wire encryption and one without),
+and
 
 ```bash
-SPELAION_TEST_FIREBIRD=127.0.0.1:13050 cargo test
+SPELAION_TEST_FIREBIRD=127.0.0.1:13050 SPELAION_TEST_FIREBIRD_PLAIN=127.0.0.1:13051 cargo test
 ci/more-tests.sh
 ```
 
-run the type zoo and the protocol's conformance set against this plugin's own program, then the
-patched client's own tests. Without the variable the tests that need the server are skipped,
-which does not count as tested.
+run the type zoo, cancelling and the protocol's conformance set against this plugin's own
+program, then the patched client's own tests. Without the variables the tests that need the
+servers are skipped, which does not count as tested.
 
 To try a build with SpelaionDB, point a development build of it at the program
 (`SPELAION_DEV_PLUGIN_FIREBIRD=/path/to/target/debug/spelaiondb-plugin-firebird`, in

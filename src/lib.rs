@@ -5,10 +5,11 @@
 //! The client is synchronous, so each connection lives in a thread of its own (an actor) and
 //! the rest of the program talks to it through channels, as SpelaionDB's Oracle plugin does.
 //!
-//! **A running statement cannot be cancelled yet**: the client never sends `op_cancel`, and
-//! with wire encryption on that needs a writer shared between two threads (a follow-up of
-//! SDB-319). The plugin says so (`cancel: false`), and its own transactions wait at most
-//! [`exec::LOCK_TIMEOUT`] seconds for a lock.
+//! A cancel reaches the statement running there through the patched client's `op_cancel`
+//! (`vendor/rsfbclient-rust/PATCHED.md`, 8), written to the socket while the thread waits
+//! for the statement's answer, with the contract's `thread_cancel`: it stops what was sent
+//! before it, queued or running, and never what is sent after it. `exec.rs` says when the
+//! server acts on one.
 //!
 //! What the client cannot do is said, never worked around: TLS (Firebird has none: its wire
 //! encryption is used when the server asks for it, and a tunnel is the way to TLS), a client
@@ -24,6 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use rsfbclient_core::{Dialect, FirebirdClientDbOps, charset};
 use rsfbclient_rust::{RustFbClient, RustFbClientAttachmentConfig};
+use spelaion_driver_api::thread_cancel::{Canceller, Closer};
 use spelaion_driver_api::{
     CancelHandle, Capabilities, ConnectParams, Connection, Driver, DriverError, EventStream,
     ExecEvent, ExecOptions, ObjectInfo, ReferencingKey, Result, SchemaColumn, SchemaInfo,
@@ -69,26 +71,47 @@ impl Driver for FirebirdDriver {
                         return;
                     }
                 };
+                // `None` for a server older than protocol 12: it has no `op_cancel`.
+                let sender = client.cancel_sender();
+                let cancels = match sender {
+                    Some(_) => exec::Cancels::Allowed,
+                    None => exec::Cancels::Unsupported,
+                };
+                let canceller = Canceller::new(Box::new(move || {
+                    if let Some(sender) = &sender {
+                        // A failed write is a lost connection, which the thread reports.
+                        let _ = sender.cancel();
+                    }
+                }));
+                let closer = Closer(Arc::clone(&canceller));
                 let mut session = exec::Session {
                     client,
                     db,
                     transaction: exec::Transaction::Idle,
                     read_only,
+                    cancels,
                 };
-                let _ = ready_tx.send(Ok(()));
-                actor(&mut session, &thread_closed, inbox);
+                // Between statements the server drops cancels (`exec.rs`).
+                session.hold_cancel();
+                let _ = ready_tx.send(Ok((
+                    Arc::clone(&canceller),
+                    cancels != exec::Cancels::Unsupported,
+                )));
+                actor(&mut session, &canceller, &thread_closed, inbox);
+                drop(closer);
                 let _ = session.client.detach_database(&mut session.db);
             })
             .map_err(|e| DriverError::Other(format!("could not start the Firebird thread: {e}")))?;
-        ready_rx.await.map_err(|_| {
+        let (canceller, can_cancel) = ready_rx.await.map_err(|_| {
             DriverError::Connection("the Firebird thread ended while connecting".into())
         })??;
         Ok(Box::new(FirebirdConnection {
             commands,
             closed,
+            cancel: Arc::new(FirebirdCancel(canceller)),
             capabilities: Capabilities {
                 transactions: true,
-                cancel: false,
+                cancel: can_cancel,
                 explain: false,
                 editable_results: false,
                 schemas: false,
@@ -190,6 +213,8 @@ type Reply<T> = oneshot::Sender<Result<T>>;
 
 enum Command {
     Execute {
+        /// Its id for cancelling (`thread_cancel`).
+        id: u64,
         sql: String,
         params: Vec<String>,
         batch_size: usize,
@@ -209,18 +234,26 @@ const VERSION: &str = "SELECT RDB$GET_CONTEXT('SYSTEM', 'ENGINE_VERSION') FROM R
 /// The connection thread's loop. Ends when the `FirebirdConnection` is dropped.
 fn actor(
     session: &mut exec::Session,
+    canceller: &Arc<Canceller>,
     closed: &AtomicBool,
     mut inbox: mpsc::UnboundedReceiver<Command>,
 ) {
     while let Some(command) = inbox.blocking_recv() {
         match command {
             Command::Execute {
+                id,
                 sql,
                 params,
                 batch_size,
                 events,
             } => {
-                let result = session.execute(&sql, params, batch_size, &events);
+                // A cancel that reached it while it was queued means it never starts; one
+                // that reaches it while it runs is sent again until it ends (`thread_cancel`).
+                let work = canceller.begin(id);
+                let result = work
+                    .check()
+                    .and_then(|()| session.execute(&sql, params, batch_size, &events, &work));
+                drop(work);
                 note_lost(closed, &result);
                 if let Err(e) = result {
                     let _ = events.blocking_send(Err(e));
@@ -286,6 +319,7 @@ fn note_lost<T>(closed: &AtomicBool, result: &Result<T>) {
 struct FirebirdConnection {
     commands: mpsc::UnboundedSender<Command>,
     closed: Arc<AtomicBool>,
+    cancel: Arc<FirebirdCancel>,
     capabilities: Capabilities,
 }
 
@@ -303,14 +337,17 @@ impl FirebirdConnection {
     fn run(&self, sql: &str, params: Vec<String>, opts: &ExecOptions) -> Result<EventStream> {
         // Bounded: when nobody reads, the Firebird thread waits instead of filling memory.
         let (events, rx) = mpsc::channel::<Result<ExecEvent>>(4);
-        self.commands
-            .send(Command::Execute {
-                sql: sql.to_string(),
-                params,
-                batch_size: opts.batch_size.max(1),
-                events,
-            })
-            .map_err(|_| gone())?;
+        self.cancel.0.submit(|id| {
+            self.commands
+                .send(Command::Execute {
+                    id,
+                    sql: sql.to_string(),
+                    params,
+                    batch_size: opts.batch_size.max(1),
+                    events,
+                })
+                .map_err(|_| gone())
+        })?;
         Ok(Box::pin(futures_util::stream::unfold(
             rx,
             |mut rx| async move { rx.recv().await.map(|event| (event, rx)) },
@@ -338,7 +375,7 @@ impl Connection for FirebirdConnection {
     }
 
     fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
-        Arc::new(NoCancel)
+        self.cancel.clone()
     }
 
     fn is_closed(&self) -> bool {
@@ -386,16 +423,13 @@ impl Connection for FirebirdConnection {
     }
 }
 
-/// A running Firebird statement cannot be stopped yet: the client never sends `op_cancel`
-/// (`vendor/rsfbclient-rust/PATCHED.md`).
-struct NoCancel;
+/// Stops the statements submitted before it, queued or running (`thread_cancel`).
+struct FirebirdCancel(Arc<Canceller>);
 
 #[async_trait]
-impl CancelHandle for NoCancel {
+impl CancelHandle for FirebirdCancel {
     async fn cancel(&self) -> Result<()> {
-        Err(DriverError::Other(
-            "a running Firebird statement cannot be cancelled yet".into(),
-        ))
+        self.0.cancel()
     }
 }
 
