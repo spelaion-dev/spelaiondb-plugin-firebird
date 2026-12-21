@@ -68,6 +68,12 @@ maintainers' decision, no issues or pull requests are opened upstream.
    because a cancel landed on it) it was returned as the next call's error, and that
    call's own answer stayed in the stream for the call after it, which read it as its
    own: the connection was out of step from then on. It is now read and dropped.
+10. **A login on a server whose wire is not encrypted.** With `WireCrypt = Disabled` the
+    server answers `op_accept_data` and the client logs in during the attach, with a proof
+    in the attach's parameters. The proof was of the user's name as typed, the server's of
+    the name as it keeps it (uppercased unless quoted), so every such login failed ("Your
+    user name and password are not defined"). The proof now uses the same name as the login
+    over `op_cont_auth` does.
 
 When upgrading, start from the new release as published, and reapply each change or drop
 it where the upstream code now does the same. Then run `ci/more-tests.sh` (this crate's
