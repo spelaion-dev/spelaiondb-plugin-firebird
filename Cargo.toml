@@ -2,7 +2,7 @@
 # The program's name, which is what SpelaionDB's plugins.toml pins.
 name = "spelaiondb-plugin-firebird"
 description = "Firebird for SpelaionDB: the engine's driver, served as a plugin"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/spelaion-dev/spelaiondb-plugin-firebird"
