@@ -359,6 +359,17 @@ fn dpb(data: &[DpbData<'_>]) -> Bytes {
     dpb.freeze()
 }
 
+/// Cancel request: `kind` is one of `fb_cancel_*` (`fb_cancel_raise` stops what the attachment
+/// runs). The server sends no answer. Patched for SpelaionDB (PATCHED.md, 8).
+pub fn cancel(kind: u32) -> Bytes {
+    let mut req = BytesMut::with_capacity(8);
+
+    req.put_u32(WireOp::Cancel as u32);
+    req.put_u32(kind);
+
+    req.freeze()
+}
+
 /// Detach from the database request
 pub fn detach(db_handle: u32) -> Bytes {
     let mut tr = BytesMut::with_capacity(8);

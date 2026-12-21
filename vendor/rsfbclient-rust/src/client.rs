@@ -5,17 +5,17 @@ use std::{
     collections::VecDeque,
     env,
     io::{Read, Write},
-    net::{SocketAddr, TcpStream, ToSocketAddrs},
+    net::{TcpStream, ToSocketAddrs},
     time::Duration,
 };
 
 use crate::{
-    arc4::*,
     blr,
     consts::{AuthPluginType, ProtocolVersion, WireOp},
     events::*,
     raw::RawValue,
     srp::*,
+    stream::{CancelSender, FbStream},
     util::*,
     wire::*,
     xsqlda::{parse_xsqlda, xsqlda_to_blr, PrepareInfo, XSqlVar, XSQLDA_DESCRIBE_VARS},
@@ -423,6 +423,34 @@ impl RustFbClient {
             .unwrap_or_else(err_client_not_connected)
     }
 
+    /// A handle that sends `op_cancel` on this client's connection from another thread, or
+    /// `None` when it is not connected or the server speaks a protocol older than 12, which
+    /// has no `op_cancel`. Patched for SpelaionDB (PATCHED.md, 8).
+    pub fn cancel_sender(&self) -> Option<CancelSender> {
+        let conn = self.conn.as_ref()?;
+        match conn.version {
+            ProtocolVersion::V10 | ProtocolVersion::V11 => None,
+            ProtocolVersion::V12 | ProtocolVersion::V13 => Some(conn.socket.cancel_sender()),
+        }
+    }
+
+    /// `op_cancel` of `kind` (`fb_cancel_*`) from the connection's own thread, as fbclient's
+    /// `fb_cancel_operation`: `fb_cancel_disable` makes the server ignore cancels until
+    /// `fb_cancel_enable`. The server sends no answer. Patched for SpelaionDB (PATCHED.md, 8).
+    pub fn cancel_operation(&mut self, kind: u32) -> Result<(), FbError> {
+        let conn = self.conn.as_mut().map_or_else(err_client_not_connected, Ok)?;
+        match conn.version {
+            ProtocolVersion::V10 | ProtocolVersion::V11 => {
+                Err("the server's protocol has no op_cancel (it needs protocol 12)".into())
+            }
+            ProtocolVersion::V12 | ProtocolVersion::V13 => {
+                conn.socket.write_all(&cancel(kind))?;
+                conn.socket.flush()?;
+                Ok(())
+            }
+        }
+    }
+
     /// Streaming fetch with no per-row allocation: each row is decoded straight
     /// into a reusable `Vec<RawValue>` (text borrows the read buffer, so there is
     /// no `Vec<Column>` and no `String` per row) and handed to `visit`. The
@@ -471,7 +499,8 @@ impl FirebirdWireConnection {
             .map(|addr| addr.to_string())
             .unwrap_or_default();
 
-        let mut socket = FbStream::Plain(socket);
+        // Patched for SpelaionDB (PATCHED.md, 8): split in halves, the writing one shared.
+        let mut socket = FbStream::new(socket, READ_BUFFER_LEN)?;
 
         // Random key for the srp
         let srp_key: [u8; 32] = rand::random();
@@ -1564,7 +1593,14 @@ fn skip_lazy_responses(resp: &mut Bytes, lazy_count: &mut u32) -> Result<u32, Fb
             return err_conn_rejected(op_code);
         }
         *lazy_count -= 1;
-        parse_response(resp)?;
+        // Patched for SpelaionDB (PATCHED.md, 9): a lazy answer that is an error (a statement
+        // the server could not free, say because a cancel landed on it) is read and dropped.
+        // Returned, it was taken for the answer of the call that read it, whose own answer
+        // then stayed in the stream for the next call to read as its own.
+        match parse_response(resp) {
+            Err(e) if is_incomplete(&e) => return Err(e),
+            Ok(_) | Err(_) => {}
+        }
 
         op_code = next_op_code(resp)?;
     }
@@ -1754,14 +1790,8 @@ where
     socket.write_all(&crypt("Arc4", "Symmetric"))?;
     socket.flush()?;
 
-    socket = FbStream::Arc4(Arc4Stream::new(
-        match socket {
-            FbStream::Plain(s) => s,
-            _ => unreachable!("Stream was already encrypted!"),
-        },
-        &verifier.get_key(),
-        buff.len(),
-    ));
+    // Patched for SpelaionDB (PATCHED.md, 8): both halves of the split socket.
+    socket.enable_arc4(&verifier.get_key())?;
 
     read_response(&mut socket, buff, pending, &mut 0)?;
 
@@ -1803,50 +1833,6 @@ pub struct BlobHandle(u32);
 #[derive(Debug, Clone, Copy)]
 /// A blob Identificator
 pub struct BlobId(pub(crate) u64);
-
-/// Firebird tcp stream, may be encrypted
-enum FbStream {
-    /// Plaintext stream
-    Plain(TcpStream),
-
-    /// Arc4 ecrypted stream
-    Arc4(Arc4Stream<TcpStream>),
-}
-
-impl FbStream {
-    /// Address of the server this stream is connected to
-    fn peer_addr(&self) -> std::io::Result<SocketAddr> {
-        match self {
-            FbStream::Plain(s) => s.peer_addr(),
-            FbStream::Arc4(s) => s.peer_addr(),
-        }
-    }
-}
-
-impl Read for FbStream {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            FbStream::Plain(s) => s.read(buf),
-            FbStream::Arc4(s) => s.read(buf),
-        }
-    }
-}
-
-impl Write for FbStream {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            FbStream::Plain(s) => s.write(buf),
-            FbStream::Arc4(s) => s.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            FbStream::Plain(s) => s.flush(),
-            FbStream::Arc4(s) => s.flush(),
-        }
-    }
-}
 
 #[cfg(test)]
 mod read_tests {
@@ -1892,6 +1878,40 @@ mod read_tests {
 
         let resp = read_response(&mut socket, &mut buff, &mut pending, &mut 0);
         (resp, pending)
+    }
+
+    /// The lazy answer to a `free_statement` that failed (a cancel landed on it) is read
+    /// and dropped: the call reading it gets its own answer, and nothing is left behind for
+    /// the next call to take as its own. Patched for SpelaionDB (PATCHED.md, 9).
+    #[test]
+    fn a_lazy_answer_that_is_an_error_is_dropped() {
+        let mut data = BytesMut::new();
+        data.put_u32(WireOp::Response as u32);
+        data.put_u32(0);
+        data.put_u64(0);
+        data.put_wire_bytes(&[]);
+        data.put_u32(ibase::isc_arg_gds);
+        data.put_u32(ibase::isc_cancelled);
+        data.put_u32(ibase::isc_arg_end);
+        data.put_slice(&op_response(7));
+        let len = data.len();
+
+        for chunk in [1, 3, len] {
+            let mut socket = Chunked {
+                data: data.to_vec(),
+                pos: 0,
+                chunk,
+            };
+            let mut buff = vec![0u8; 2048];
+            let mut pending = Bytes::new();
+            let mut lazy_count = 1;
+
+            let resp = read_response(&mut socket, &mut buff, &mut pending, &mut lazy_count)
+                .unwrap_or_else(|e| panic!("chunk {chunk}: {e}"));
+            assert_eq!(resp.handle, 7, "chunk {chunk}");
+            assert_eq!(lazy_count, 0, "chunk {chunk}");
+            assert!(pending.is_empty(), "chunk {chunk}: {} left", pending.len());
+        }
     }
 
     /// A response delivered one byte at a time must be reassembled, not

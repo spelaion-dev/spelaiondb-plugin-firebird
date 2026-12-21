@@ -44,13 +44,33 @@ maintainers' decision, no issues or pull requests are opened upstream.
    options (read only, isolation, wait) are the server's reading of the statement: the
    client never parses it.
 
-**Not done: cancel.** The client never sends `op_cancel`. It would have to be written to
-the socket while another call blocks reading it, and with wire encryption on (Arc4) the
-cipher state of the writing half is shared, so the socket's writer would have to be
-shared behind a lock. Until then the plugin says it cannot cancel (SpelaionDB's Plane
-card for it is linked from SDB-319).
+8. **Cancel (`op_cancel`).** The release never sent it. It has to reach the server while
+   the connection's thread is blocked reading the answer to a statement, and with wire
+   encryption on (Arc4) each direction's cipher state moves on with every byte.
+   - `stream.rs` splits the socket in two halves (`TcpStream::try_clone`). The reading half
+     and its cipher stay with the connection's thread. The writing half and its cipher are
+     shared behind a lock with `CancelSender`s: the thread's writes are kept until `flush`
+     (or its next read) and sent whole under that lock, so packets from two threads never
+     interleave and one cipher stream covers them all. `Arc4Stream` is gone; `arc4.rs`
+     keeps the cipher.
+   - `RustFbClient::cancel_sender` gives the handle (`None` before protocol 12, which has no
+     `op_cancel`); `CancelSender::cancel` sends `fb_cancel_raise`, from any thread.
+   - `RustFbClient::cancel_operation` sends any `fb_cancel_*` from the connection's own
+     thread, as fbclient's `fb_cancel_operation`: `fb_cancel_disable` and `fb_cancel_enable`.
+   - `is_cancelled` tells a call a cancel stopped (`isc_cancelled`): the client keeps the
+     message, not the code, and the message is the client's own text for that code.
+   - Seen on Firebird 5, and why the plugin holds cancels between statements
+     (`fb_cancel_disable`): a cancel stops a rollback too, which then leaves its transaction
+     open; and a cancel that arrives as a call ends can be kept and fail the attachment's
+     next call. `fb_cancel_disable` drops cancels and forgets a kept one.
+9. **A lazy answer that is an error.** `free_statement`'s answer comes with the next call
+   (`lazy_count`). When it was an error (a statement the server could not free, say
+   because a cancel landed on it) it was returned as the next call's error, and that
+   call's own answer stayed in the stream for the call after it, which read it as its
+   own: the connection was out of step from then on. It is now read and dropped.
 
 When upgrading, start from the new release as published, and reapply each change or drop
 it where the upstream code now does the same. Then run `ci/more-tests.sh` (this crate's
 own tests) and the plugin's tests against the servers of `testing/compose.yaml`: the type
-zoo, above all NUMERIC(18,x), INT128, DECFLOAT, the zoned types and `OCTETS`.
+zoo, above all NUMERIC(18,x), INT128, DECFLOAT, the zoned types and `OCTETS`, and cancelling
+with the wire encrypted and not.
