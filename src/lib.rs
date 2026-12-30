@@ -61,6 +61,8 @@ impl Driver for FirebirdDriver {
         let (commands, inbox) = mpsc::unbounded_channel();
         let closed = Arc::new(AtomicBool::new(false));
         let thread_closed = closed.clone();
+        let waiting = Arc::new(Waiting::default());
+        let (thread_waiting, waited) = (waiting.clone(), waiting.clone());
         std::thread::Builder::new()
             .name("firebird connection".into())
             .spawn(move || {
@@ -81,9 +83,11 @@ impl Driver for FirebirdDriver {
                 let pace = Arc::new(Pace::default());
                 let paced = Arc::clone(&pace);
                 let canceller = Canceller::new(Box::new(move || {
-                    if let Some(sender) = &sender
-                        && paced.due()
-                    {
+                    let Some(sender) = &sender else { return };
+                    if waited.given_up() {
+                        // The thread's read ends, and the thread with it.
+                        sender.close();
+                    } else if paced.due() {
                         // A failed write is a lost connection, which the thread reports.
                         let _ = sender.cancel();
                     }
@@ -102,7 +106,14 @@ impl Driver for FirebirdDriver {
                     Arc::clone(&canceller),
                     cancels != exec::Cancels::Unsupported,
                 )));
-                actor(&mut session, &canceller, &pace, &thread_closed, inbox);
+                actor(
+                    &mut session,
+                    &canceller,
+                    &pace,
+                    &thread_waiting,
+                    &thread_closed,
+                    inbox,
+                );
                 drop(closer);
                 let _ = session.client.detach_database(&mut session.db);
             })
@@ -113,6 +124,7 @@ impl Driver for FirebirdDriver {
         Ok(Box::new(FirebirdConnection {
             commands,
             closed,
+            waiting,
             cancel: Arc::new(FirebirdCancel(canceller)),
             capabilities: Capabilities {
                 transactions: true,
@@ -241,6 +253,7 @@ fn actor(
     session: &mut exec::Session,
     canceller: &Arc<Canceller>,
     pace: &Pace,
+    waiting: &Waiting,
     closed: &AtomicBool,
     mut inbox: mpsc::UnboundedReceiver<Command>,
 ) {
@@ -256,6 +269,7 @@ fn actor(
             } => {
                 // A cancel that reached it while it was queued means it never starts; one
                 // that reaches it while it runs is sent again until it ends ([`Pace`]).
+                waiting.lock().events = Some(events.downgrade());
                 let work = canceller.begin(id);
                 let result = work
                     .check()
@@ -326,8 +340,15 @@ fn note_lost<T>(closed: &AtomicBool, result: &Result<T>) {
 struct FirebirdConnection {
     commands: mpsc::UnboundedSender<Command>,
     closed: Arc<AtomicBool>,
+    waiting: Arc<Waiting>,
     cancel: Arc<FirebirdCancel>,
     capabilities: Capabilities,
+}
+
+impl Drop for FirebirdConnection {
+    fn drop(&mut self) {
+        self.waiting.lock().dropped = true;
+    }
 }
 
 fn gone() -> DriverError {
@@ -476,6 +497,46 @@ impl Pace {
     /// Something else runs: its first cancel goes at once.
     fn restart(&self) {
         *self.lock() = Sent::default();
+    }
+}
+
+/// The most a cancelled statement's answer is waited for once nobody wants it: if the network lost
+/// the connection with no notice, it never comes, and the cancels and the connection would stay
+/// until the program ends (SpelaionDB's SDB-873).
+const ABANDONED_FOR: Duration = Duration::from_secs(10);
+
+/// Whether anybody still waits for what the connection's thread runs.
+#[derive(Default)]
+struct Waiting(Mutex<Waited>);
+
+#[derive(Default)]
+struct Waited {
+    /// The connection was dropped.
+    dropped: bool,
+    /// Where the last statement's events go.
+    events: Option<mpsc::WeakSender<Result<ExecEvent>>>,
+    /// Since when a cancel has found nobody waiting.
+    since: Option<Instant>,
+}
+
+impl Waiting {
+    fn lock(&self) -> MutexGuard<'_, Waited> {
+        // Valid whatever a panicking holder left.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether nobody has waited for [`ABANDONED_FOR`]. Asked again and again while a cancelled
+    /// statement runs.
+    fn given_up(&self) -> bool {
+        let mut waited = self.lock();
+        let read = || {
+            let events = waited.events.as_ref().and_then(mpsc::WeakSender::upgrade);
+            events.is_some_and(|events| !events.is_closed())
+        };
+        if !waited.dropped || read() {
+            return false;
+        }
+        waited.since.get_or_insert_with(Instant::now).elapsed() >= ABANDONED_FOR
     }
 }
 

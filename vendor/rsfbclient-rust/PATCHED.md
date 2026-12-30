@@ -74,6 +74,14 @@ maintainers' decision, no issues or pull requests are opened upstream.
     the name as it keeps it (uppercased unless quoted), so every such login failed ("Your
     user name and password are not defined"). The proof now uses the same name as the login
     over `op_cont_auth` does.
+11. **A statement that has run, told apart from what is asked about it.** `execute` runs the
+    statement and then asks how many rows it changed, and `execute2` then reads the blobs of its
+    row. A cancel that landed on those failed the call, though the statement had run.
+    `execute_only` and `affected_rows` are the two halves of `execute`, so that cancels are held
+    between them, and `execute2_then_hold` holds them itself before it reads a blob.
+12. **A lost connection is one.** A connection the server closed was `FbError::Other`, as any
+    text; it is `FbError::Io` now. `is_shut_down` tells the server's own words for an attachment
+    that it ended. `CancelSender::close` closes the connection from another thread.
 
 When upgrading, start from the new release as published, and reapply each change or drop
 it where the upstream code now does the same. Then run `ci/more-tests.sh` (this crate's

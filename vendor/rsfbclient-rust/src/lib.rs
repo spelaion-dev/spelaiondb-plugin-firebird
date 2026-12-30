@@ -16,6 +16,8 @@ pub use client::{DbHandle, RustFbClient, RustFbClientAttachmentConfig, StmtHandl
 pub use raw::RawValue;
 // Patched for SpelaionDB (PATCHED.md, 8): whether a call was stopped by a cancel.
 pub use stream::is_cancelled;
+// Patched for SpelaionDB (PATCHED.md, 12): whether the server ended the attachment.
+pub use stream::is_shut_down;
 // Patched for SpelaionDB (PATCHED.md, 8): what sends `op_cancel` from another thread.
 pub use stream::CancelSender;
 // Patched for SpelaionDB (PATCHED.md, 4): a prepared statement, whose columns it tells.
