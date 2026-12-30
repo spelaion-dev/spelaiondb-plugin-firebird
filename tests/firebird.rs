@@ -896,6 +896,73 @@ async fn a_long_statement_stops_on_cancel_and_the_connection_goes_on() {
     }
 }
 
+/// SDB-857: a server that does not stop got a cancel every 10 ms. Here it is reached through a local
+/// port that keeps what the plugin sends once the statement runs, which is only its cancels, and
+/// lets it go after a while.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_does_not_stop_is_asked_slowly_and_stops_later() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _turn = TURN.lock().await;
+    for (label, (host, port)) in every_server() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let local = listener.local_addr().unwrap().port();
+        let holds = Arc::new(AtomicBool::new(false));
+        let cancels = Arc::new(AtomicUsize::new(0));
+        let (held, counted) = (holds.clone(), cancels.clone());
+        tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = tokio::net::TcpStream::connect((host.as_str(), port))
+                .await
+                .unwrap();
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = server.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+            });
+            let mut kept = Vec::new();
+            let mut buffer = vec![0; 65_536];
+            while let Ok(read) = from_client.read(&mut buffer).await {
+                if read == 0 {
+                    return;
+                }
+                kept.extend_from_slice(&buffer[..read]);
+                if held.load(Ordering::SeqCst) {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                }
+                to_server.write_all(&kept).await.unwrap();
+                kept.clear();
+            }
+        });
+        let c = connect(&("127.0.0.1".into(), local), false).await;
+        let cancel = c.cancel_handle();
+        let (ended, asked) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(30), ending(c.as_ref(), SLOW)),
+            async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                holds.store(true, Ordering::SeqCst);
+                cancel.cancel().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(8500)).await;
+                holds.store(false, Ordering::SeqCst);
+                cancels.load(Ordering::SeqCst)
+            }
+        );
+        assert!((4..=7).contains(&asked), "{label}: asked {asked} times");
+        let ended = ended.unwrap_or_else(|_| panic!("{label}: it went on running"));
+        assert!(
+            matches!(ended, Err(DriverError::Cancelled)),
+            "{label}: {ended:?}"
+        );
+        // The next statement is not cancelled by any of those.
+        assert_eq!(count(c.as_ref(), "RDB$DATABASE").await, "1", "{label}");
+    }
+}
+
 /// A cancel stops what was sent before it, queued or running, and never what is sent after
 /// it: not when nothing runs, and not when it reaches the server as a statement ends, which
 /// Firebird would otherwise keep for the attachment's next call.
