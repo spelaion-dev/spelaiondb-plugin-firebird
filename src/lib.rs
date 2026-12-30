@@ -8,8 +8,8 @@
 //! A cancel reaches the statement running there through the patched client's `op_cancel`
 //! (`vendor/rsfbclient-rust/PATCHED.md`, 8), written to the socket while the thread waits
 //! for the statement's answer, with the contract's `thread_cancel`: it stops what was sent
-//! before it, queued or running, and never what is sent after it. `exec.rs` says when the
-//! server acts on one.
+//! before it, queued or running, and never what is sent after it. [`Pace`] spaces them out, and
+//! `exec.rs` says when the server acts on one.
 //!
 //! What the client cannot do is said, never worked around: TLS (Firebird has none: its wire
 //! encryption is used when the server asks for it, and a tunnel is the way to TLS), a client
@@ -19,8 +19,9 @@ mod exec;
 mod introspect;
 mod types;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use rsfbclient_core::{Dialect, FirebirdClientDbOps, charset};
@@ -77,8 +78,12 @@ impl Driver for FirebirdDriver {
                     Some(_) => exec::Cancels::Allowed,
                     None => exec::Cancels::Unsupported,
                 };
+                let pace = Arc::new(Pace::default());
+                let paced = Arc::clone(&pace);
                 let canceller = Canceller::new(Box::new(move || {
-                    if let Some(sender) = &sender {
+                    if let Some(sender) = &sender
+                        && paced.due()
+                    {
                         // A failed write is a lost connection, which the thread reports.
                         let _ = sender.cancel();
                     }
@@ -97,7 +102,7 @@ impl Driver for FirebirdDriver {
                     Arc::clone(&canceller),
                     cancels != exec::Cancels::Unsupported,
                 )));
-                actor(&mut session, &canceller, &thread_closed, inbox);
+                actor(&mut session, &canceller, &pace, &thread_closed, inbox);
                 drop(closer);
                 let _ = session.client.detach_database(&mut session.db);
             })
@@ -235,10 +240,12 @@ const VERSION: &str = "SELECT RDB$GET_CONTEXT('SYSTEM', 'ENGINE_VERSION') FROM R
 fn actor(
     session: &mut exec::Session,
     canceller: &Arc<Canceller>,
+    pace: &Pace,
     closed: &AtomicBool,
     mut inbox: mpsc::UnboundedReceiver<Command>,
 ) {
     while let Some(command) = inbox.blocking_recv() {
+        pace.restart();
         match command {
             Command::Execute {
                 id,
@@ -248,7 +255,7 @@ fn actor(
                 events,
             } => {
                 // A cancel that reached it while it was queued means it never starts; one
-                // that reaches it while it runs is sent again until it ends (`thread_cancel`).
+                // that reaches it while it runs is sent again until it ends ([`Pace`]).
                 let work = canceller.begin(id);
                 let result = work
                     .check()
@@ -420,6 +427,55 @@ impl Connection for FirebirdConnection {
         let schema = schema.to_string();
         self.ask(|reply| Command::SchemaObjects(schema, reply))
             .await
+    }
+}
+
+/// How long after each `op_cancel` the next one goes, and then every [`THEN_EVERY`] while the
+/// statement runs: the first may reach the server before it starts, and it is dropped.
+const CANCEL_AGAIN_AFTER: [Duration; 5] = [
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+    Duration::from_millis(1600),
+    Duration::from_millis(3200),
+];
+const THEN_EVERY: Duration = Duration::from_secs(5);
+
+/// Spaces out the cancels of one statement. `thread_cancel` asks every 10 ms, which is meant for an
+/// engine inside the program: a server that does not stop would get a hundred a second
+/// (SpelaionDB's SDB-857).
+#[derive(Default)]
+struct Pace(Mutex<Sent>);
+
+#[derive(Default)]
+struct Sent {
+    count: usize,
+    /// When the next one may go; none was sent yet without it.
+    next: Option<Instant>,
+}
+
+impl Pace {
+    fn lock(&self) -> MutexGuard<'_, Sent> {
+        // A count and a time, valid whatever a panicking holder left.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a cancel goes now. It is then counted as sent.
+    fn due(&self) -> bool {
+        let mut sent = self.lock();
+        let now = Instant::now();
+        if sent.next.is_some_and(|next| now < next) {
+            return false;
+        }
+        let wait = CANCEL_AGAIN_AFTER.get(sent.count).copied();
+        sent.next = Some(now + wait.unwrap_or(THEN_EVERY));
+        sent.count += 1;
+        true
+    }
+
+    /// Something else runs: its first cancel goes at once.
+    fn restart(&self) {
+        *self.lock() = Sent::default();
     }
 }
 
