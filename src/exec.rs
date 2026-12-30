@@ -21,6 +21,10 @@
 //! ending the transaction the plugin started for it. Firebird stops a rollback that a cancel
 //! lands on, leaving its transaction open, and can keep a cancel that arrives as a call ends
 //! for the attachment's next call: holding them between statements prevents both.
+//!
+//! A write that has run in the user's transaction stays there, whatever is cancelled after it:
+//! "cancelled" would have the person run it again. So cancels are held as soon as it has run, for
+//! the count of its rows and for the rows it returns (SpelaionDB's SDB-873).
 
 use rsfbclient_core::ibase::{fb_cancel_disable, fb_cancel_enable};
 use rsfbclient_core::{
@@ -260,7 +264,7 @@ impl Session {
                 drop_statement(&mut self.client, &mut stmt);
                 return self.finish(tr, own, kind, sql).map(|()| Ran::Control);
             }
-            _ => self.statement(tr, kind, &mut stmt, params, batch_size, events, work),
+            _ => self.statement(tr, own, kind, &mut stmt, params, batch_size, events, work),
         };
         self.hold_cancel();
         drop_statement(&mut self.client, &mut stmt);
@@ -275,6 +279,7 @@ impl Session {
     fn statement(
         &mut self,
         mut tr: TrHandle,
+        own: bool,
         kind: StmtType,
         stmt: &mut rsfbclient_rust::StmtHandleData,
         params: Vec<String>,
@@ -285,12 +290,12 @@ impl Session {
         work.check()?;
         let params: Vec<SqlType> = params.into_iter().map(SqlType::Text).collect();
         if stmt.columns().is_empty() {
-            let affected = self
-                .client
-                .execute(&mut self.db, &mut tr, stmt, params)
+            self.client
+                .execute_only(&mut tr, stmt, params)
                 .map_err(map_error)?;
+            let changed = self.changed(stmt)?;
             let dml = matches!(kind, StmtType::Insert | StmtType::Update | StmtType::Delete);
-            return Ok(dml.then_some(affected as u64));
+            return Ok(changed.filter(|_| dml));
         }
         let (schema, readers) = schema(stmt.columns())?;
         let mut batch = Batch::new(schema.clone(), readers);
@@ -299,8 +304,11 @@ impl Session {
             // the execution, as one row.
             let row = self
                 .client
-                .execute2(&mut self.db, &mut tr, stmt, params)
+                .execute2_then_hold(&mut tr, stmt, params)
                 .map_err(map_error)?;
+            if self.cancels == Cancels::Allowed {
+                self.cancels = Cancels::Held;
+            }
             if events
                 .blocking_send(Ok(ExecEvent::Columns(schema)))
                 .is_err()
@@ -312,15 +320,22 @@ impl Session {
             return Ok(None);
         }
         self.client
-            .execute(&mut self.db, &mut tr, stmt, params)
+            .execute_only(&mut tr, stmt, params)
             .map_err(map_error)?;
+        // A `RETURNING` of several rows has changed them all by now. In a transaction of its own
+        // a cancel still undoes it.
+        let stays = self.changed(stmt)?.is_some_and(|rows| rows > 0) && !own;
+        if !stays {
+            self.allow_cancel();
+        }
+        let check = || if stays { Ok(()) } else { work.check() };
         if events
             .blocking_send(Ok(ExecEvent::Columns(schema)))
             .is_err()
         {
             return Ok(None);
         }
-        while let Some(row) = work.check().and_then(|()| {
+        while let Some(row) = check().and_then(|()| {
             self.client
                 .fetch(&mut self.db, &mut tr, stmt)
                 .map_err(map_error)
@@ -338,6 +353,17 @@ impl Session {
             let _ = events.blocking_send(Ok(ExecEvent::Batch(batch.take()?)));
         }
         Ok(None)
+    }
+
+    /// How many rows the statement that has just run changed, with cancels held from here on.
+    /// `None` when the server does not say: it has run all the same.
+    fn changed(&mut self, stmt: &rsfbclient_rust::StmtHandleData) -> Result<Option<u64>> {
+        self.hold_cancel();
+        match self.client.affected_rows(stmt).map_err(map_error) {
+            Ok(rows) => Ok(Some(rows as u64)),
+            Err(e) if is_lost(&e) => Err(e),
+            Err(_) => Ok(None),
+        }
     }
 
     /// `SET TRANSACTION`: starts the transaction it describes, which lasts until `COMMIT` or
@@ -499,6 +525,14 @@ fn drop_statement(client: &mut RustFbClient, stmt: &mut rsfbclient_rust::StmtHan
 pub(crate) fn map_error(e: FbError) -> DriverError {
     if rsfbclient_rust::is_cancelled(&e) {
         return DriverError::Cancelled;
+    }
+    if rsfbclient_rust::is_shut_down(&e) {
+        return DriverError::Connection(match e {
+            FbError::Sql { msg, .. } => {
+                format!("Firebird ended the connection: {}", msg.trim_end())
+            }
+            other => other.to_string(),
+        });
     }
     match e {
         FbError::Sql { msg, code } => DriverError::Database {

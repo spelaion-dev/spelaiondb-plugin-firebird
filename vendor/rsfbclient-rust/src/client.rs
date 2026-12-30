@@ -434,6 +434,42 @@ impl RustFbClient {
         }
     }
 
+    /// `execute` in two halves: this one runs the statement, and [`Self::affected_rows`] asks
+    /// how many rows it changed. Patched for SpelaionDB (PATCHED.md, 11).
+    pub fn execute_only(
+        &mut self,
+        tr_handle: &mut TrHandle,
+        stmt_handle: &mut StmtHandleData,
+        params: Vec<SqlType>,
+    ) -> Result<(), FbError> {
+        self.conn
+            .as_mut()
+            .map(|conn| conn.execute_only(tr_handle, stmt_handle, &params))
+            .unwrap_or_else(err_client_not_connected)
+    }
+
+    /// The rows an executed statement changed. Patched for SpelaionDB (PATCHED.md, 11).
+    pub fn affected_rows(&mut self, stmt_handle: &StmtHandleData) -> Result<usize, FbError> {
+        self.conn
+            .as_mut()
+            .map(|conn| conn.affected_rows(stmt_handle))
+            .unwrap_or_else(err_client_not_connected)
+    }
+
+    /// `execute2` that has the server ignore cancels (`fb_cancel_disable`) once the statement has
+    /// run, before its blobs are read. Patched for SpelaionDB (PATCHED.md, 11).
+    pub fn execute2_then_hold(
+        &mut self,
+        tr_handle: &mut TrHandle,
+        stmt_handle: &mut StmtHandleData,
+        params: Vec<SqlType>,
+    ) -> Result<Vec<Column>, FbError> {
+        self.conn
+            .as_mut()
+            .map(|conn| conn.execute2_then(tr_handle, stmt_handle, &params, true))
+            .unwrap_or_else(err_client_not_connected)
+    }
+
     /// `op_cancel` of `kind` (`fb_cancel_*`) from the connection's own thread, as fbclient's
     /// `fb_cancel_operation`: `fb_cancel_disable` makes the server ignore cancels until
     /// `fb_cancel_enable`. The server sends no answer. Patched for SpelaionDB (PATCHED.md, 8).
@@ -1054,6 +1090,17 @@ impl FirebirdWireConnection {
         stmt_handle: &mut StmtHandleData,
         params: &[SqlType],
     ) -> Result<usize, FbError> {
+        self.execute_only(tr_handle, stmt_handle, params)?;
+        self.affected_rows(stmt_handle)
+    }
+
+    /// Patched for SpelaionDB (PATCHED.md, 11): the first half of `execute`.
+    pub fn execute_only(
+        &mut self,
+        tr_handle: &mut TrHandle,
+        stmt_handle: &mut StmtHandleData,
+        params: &[SqlType],
+    ) -> Result<(), FbError> {
         if params.len() != stmt_handle.param_count {
             return Err(format!(
                 "Tried to execute a statement that has {} parameters while providing {}",
@@ -1081,8 +1128,11 @@ impl FirebirdWireConnection {
         self.socket.flush()?;
 
         self.read_response()?;
+        Ok(())
+    }
 
-        // Get affected rows
+    /// Patched for SpelaionDB (PATCHED.md, 11): the second half of `execute`.
+    pub fn affected_rows(&mut self, stmt_handle: &StmtHandleData) -> Result<usize, FbError> {
         self.socket.write_all(&info_sql(
             stmt_handle.handle.0,
             &[ibase::isc_info_sql_records as u8], // Request affected rows,
@@ -1100,6 +1150,18 @@ impl FirebirdWireConnection {
         tr_handle: &mut TrHandle,
         stmt_handle: &mut StmtHandleData,
         params: &[SqlType],
+    ) -> Result<Vec<Column>, FbError> {
+        self.execute2_then(tr_handle, stmt_handle, params, false)
+    }
+
+    /// Patched for SpelaionDB (PATCHED.md, 11): `hold` has the server ignore cancels from when
+    /// the statement has run.
+    fn execute2_then(
+        &mut self,
+        tr_handle: &mut TrHandle,
+        stmt_handle: &mut StmtHandleData,
+        params: &[SqlType],
+        hold: bool,
     ) -> Result<Vec<Column>, FbError> {
         if params.len() != stmt_handle.param_count {
             return Err(format!(
@@ -1160,6 +1222,11 @@ impl FirebirdWireConnection {
                 Ok(parsed_cols)
             },
         )?;
+
+        if hold && matches!(self.version, ProtocolVersion::V12 | ProtocolVersion::V13) {
+            self.socket.write_all(&cancel(ibase::fb_cancel_disable))?;
+            self.socket.flush()?;
+        }
 
         // Only now, with the response above fully consumed, is it safe to run the
         // extra round-trips a blob column needs: issuing them earlier would read
@@ -1553,7 +1620,11 @@ fn read_with<T>(
 
                 let len = socket.read(buff)?;
                 if len == 0 {
-                    return Err("Connection closed by the server".into());
+                    // Patched for SpelaionDB (PATCHED.md, 12): told from what a server says.
+                    return Err(FbError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "the server closed it",
+                    )));
                 }
 
                 let mut next = BytesMut::with_capacity(pending.len() + len);

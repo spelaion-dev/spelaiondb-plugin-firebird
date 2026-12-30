@@ -1045,3 +1045,245 @@ async fn a_cancel_never_reaches_what_is_sent_after_it() {
         run(c.as_ref(), &format!("DROP TABLE {table}")).await;
     }
 }
+
+/// SDB-873: in the user's transaction a write that has run stays, and one that said "cancelled"
+/// was run again. A cancel lands on the rows it returns, and around the moment it ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_has_run_in_the_users_transaction_never_says_it_was_cancelled() {
+    let _turn = TURN.lock().await;
+    for (label, server) in every_server() {
+        let c = connect(&server, false).await;
+        let c = c.as_ref();
+        let table = unique("RAN");
+        run(
+            c,
+            &format!("RECREATE TABLE {table} (ID INTEGER, N INTEGER)"),
+        )
+        .await;
+        let insert =
+            format!("INSERT INTO {table} SELECT 0, 0 FROM RDB$FIELDS a CROSS JOIN RDB$FIELDS b");
+        run(c, &insert).await;
+        let rows: u64 = count(c, &table).await.parse().unwrap();
+
+        // Its rows are being read: every one of them is changed by then.
+        run(c, "SET TRANSACTION").await;
+        let opts = ExecOptions {
+            batch_size: 100,
+            ..Default::default()
+        };
+        let update = format!("UPDATE {table} SET N = 1 RETURNING N");
+        let mut events = c.execute(&update, &opts).await.unwrap();
+        let (mut read, mut done) = (0, false);
+        while let Some(event) = events.next().await {
+            match event.unwrap_or_else(|e| panic!("{label}: {e:?}")) {
+                ExecEvent::Batch(batch) => {
+                    if read == 0 {
+                        c.cancel_handle().cancel().await.unwrap();
+                    }
+                    read += batch.num_rows() as u64;
+                }
+                ExecEvent::Done { .. } => done = true,
+                _ => {}
+            }
+        }
+        assert!(done && read == rows, "{label}: {read} of {rows} rows");
+        let changed = count(c, &format!("{table} WHERE N = 1")).await;
+        assert_eq!(changed, rows.to_string(), "{label}");
+        run(c, "ROLLBACK").await;
+
+        // Around its end, whichever comes first: what it says is what it did.
+        run(c, "SET TRANSACTION").await;
+        let started = Instant::now();
+        run(c, &insert).await;
+        let takes = started.elapsed();
+        run(c, "ROLLBACK").await;
+        for round in 0..10u32 {
+            run(c, "SET TRANSACTION").await;
+            let after = takes * (13 + round) / 20;
+            let (ended, _) = cancelled_after(c, &insert, after).await;
+            let there: u64 = count(c, &table).await.parse().unwrap();
+            match ended {
+                Ok(()) => assert_eq!(there, 2 * rows, "{label}, round {round}"),
+                Err(DriverError::Cancelled) => assert_eq!(there, rows, "{label}, round {round}"),
+                Err(e) => panic!("{label}, round {round}: {e:?}"),
+            }
+            run(c, "ROLLBACK").await;
+        }
+        run(c, &format!("DROP TABLE {table}")).await;
+    }
+}
+
+/// What a local port in front of the server without wire encryption does.
+#[derive(Clone, Copy, PartialEq)]
+enum Line {
+    Passes,
+    /// Holds the question of how many rows a statement changed until a cancel arrives. If cancels
+    /// are not held by then, it answers what Firebird does with one it kept: "cancelled".
+    KeepsACancel,
+    /// Stays open, and nothing goes through.
+    Dead,
+}
+
+/// A connection through such a port, what sets its line, and whether the port's end was closed.
+/// `None` without the server.
+async fn through_a_line() -> Option<(
+    Box<dyn Connection>,
+    tokio::sync::watch::Sender<Line>,
+    tokio::sync::watch::Receiver<&'static str>,
+)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (_, (host, port)) = every_server()
+        .into_iter()
+        .find(|(label, _)| *label == "plain")?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let local = listener.local_addr().unwrap().port();
+    let (line, now) = tokio::sync::watch::channel(Line::Passes);
+    let (says, state) = tokio::sync::watch::channel("open");
+    tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut server = tokio::net::TcpStream::connect((host.as_str(), port))
+            .await
+            .unwrap();
+        // `op_cancel` (91) of a kind, and `op_info_sql` (70).
+        let cancel = |kind: u8| [0, 0, 0, 91, 0, 0, 0, kind];
+        let has = |sent: &[u8], packet: &[u8]| sent.windows(packet.len()).any(|w| w == packet);
+        let (mut asked, mut answered) = (vec![0; 65_536], vec![0; 65_536]);
+        let mut held = false;
+        loop {
+            tokio::select! {
+                read = client.read(&mut asked) => {
+                    let read = read.unwrap_or(0);
+                    if read == 0 {
+                        says.send_replace("closed");
+                        return;
+                    }
+                    let sent = &asked[..read];
+                    let line = *now.borrow(); match line {
+                        Line::Dead => continue,
+                        Line::Passes => {}
+                        Line::KeepsACancel => {
+                            held = (held && !has(sent, &cancel(2))) || has(sent, &cancel(1));
+                            if has(sent, &[0, 0, 0, 70]) {
+                                says.send_replace("asked");
+                                let mut raise = [0; 8];
+                                client.read_exact(&mut raise).await.unwrap();
+                                assert_eq!(raise, cancel(3));
+                                if !held {
+                                    // `op_response` with `isc_cancelled` (335544794).
+                                    let mut answer = vec![0, 0, 0, 9];
+                                    answer.extend([0; 16]);
+                                    answer.extend([0, 0, 0, 1]);
+                                    answer.extend(335_544_794u32.to_be_bytes());
+                                    answer.extend([0; 4]);
+                                    client.write_all(&answer).await.unwrap();
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    server.write_all(sent).await.unwrap();
+                }
+                read = server.read(&mut answered) => {
+                    let read = read.unwrap_or(0);
+                    if *now.borrow() == Line::Dead {
+                        continue;
+                    }
+                    if read == 0 {
+                        return;
+                    }
+                    client.write_all(&answered[..read]).await.unwrap();
+                }
+            }
+        }
+    });
+    let c = connect(&("127.0.0.1".into(), local), false).await;
+    Some((c, line, state))
+}
+
+/// SDB-873: the cancel came as the write ended, and cut the question of how many rows it changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_that_lands_on_the_count_of_a_write_does_not_undo_what_it_says() {
+    let _turn = TURN.lock().await;
+    let Some((c, line, mut state)) = through_a_line().await else {
+        return;
+    };
+    let table = unique("COUNTED");
+    run(c.as_ref(), &format!("RECREATE TABLE {table} (ID INTEGER)")).await;
+    run(c.as_ref(), "SET TRANSACTION").await;
+    let insert = format!("INSERT INTO {table} VALUES (1)");
+    line.send_replace(Line::KeepsACancel);
+    let cancel = c.cancel_handle();
+    let (outcome, ()) = tokio::join!(try_run(c.as_ref(), &insert, &[]), async {
+        state.wait_for(|s| *s == "asked").await.unwrap();
+        cancel.cancel().await.unwrap();
+    });
+    line.send_replace(Line::Passes);
+    let outcome = outcome.unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(outcome.affected, Some(1));
+    run(c.as_ref(), "COMMIT").await;
+    assert_eq!(count(c.as_ref(), &table).await, "1");
+    run(c.as_ref(), &format!("DROP TABLE {table}")).await;
+}
+
+/// SDB-873: with the line dead and nobody waiting, the cancels and the connection stayed until the
+/// program ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_line_that_nobody_waits_for_is_closed() {
+    let _turn = TURN.lock().await;
+    let Some((c, line, mut state)) = through_a_line().await else {
+        return;
+    };
+    let events = c.execute(SLOW, &ExecOptions::default()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    line.send_replace(Line::Dead);
+    c.cancel_handle().cancel().await.unwrap();
+    let left = Instant::now();
+    drop((events, c));
+    let closed = state.wait_for(|s| *s == "closed");
+    tokio::time::timeout(Duration::from_secs(15), closed)
+        .await
+        .expect("the connection stayed open")
+        .unwrap();
+    // Not before: a server that is only slow still has its time.
+    assert!(
+        left.elapsed() > Duration::from_secs(9),
+        "{:?}",
+        left.elapsed()
+    );
+}
+
+/// SDB-873: a connection that the server ended was an ordinary error, and the session went on as if
+/// it were there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_the_server_ends_is_a_lost_connection() {
+    let _turn = TURN.lock().await;
+    for (label, server) in every_server() {
+        let other = connect(&server, false).await;
+        for running in [true, false] {
+            let c = connect(&server, false).await;
+            let id = run(c.as_ref(), "SELECT CURRENT_CONNECTION FROM RDB$DATABASE").await;
+            let end = format!(
+                "DELETE FROM MON$ATTACHMENTS WHERE MON$ATTACHMENT_ID = {}",
+                text(&id.rows[0][0])
+            );
+            let ended = if running {
+                let (ended, _) = tokio::join!(ending(c.as_ref(), SLOW), async {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    run(other.as_ref(), &end).await
+                });
+                ended
+            } else {
+                run(other.as_ref(), &end).await;
+                ending(c.as_ref(), "SELECT 1 FROM RDB$DATABASE").await
+            };
+            assert!(
+                matches!(ended, Err(DriverError::Connection(_))),
+                "{label}, running {running}: {ended:?}"
+            );
+            assert!(c.is_closed(), "{label}, running {running}");
+        }
+    }
+}

@@ -163,6 +163,30 @@ impl CancelSender {
         lock(&self.writer).send(&packet)?;
         Ok(())
     }
+
+    /// Closes the connection under its own thread, whose read then ends as a lost connection.
+    /// Patched for SpelaionDB (PATCHED.md, 12).
+    pub fn close(&self) {
+        // One that is closed already is what was asked for.
+        let _ = lock(&self.writer).stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// Whether `e` is the server saying that it ended the attachment or shut the database down: it
+/// answers nothing more. By its message, as [`is_cancelled`]. Patched for SpelaionDB
+/// (PATCHED.md, 12).
+pub fn is_shut_down(e: &FbError) -> bool {
+    let FbError::Sql { msg, .. } = e else {
+        return false;
+    };
+    let first = msg.lines().next().unwrap_or_default();
+    [
+        rsfbclient_core::ibase::isc_att_shutdown,
+        rsfbclient_core::ibase::isc_lost_db_connection,
+    ]
+    .iter()
+    .any(|code| crate::consts::gds_to_msg(*code).trim_end() == first)
+        || (first.starts_with("database ") && first.ends_with(" shutdown"))
 }
 
 /// Whether `e` is the server saying a cancel stopped the call (`isc_cancelled`). The client
@@ -198,6 +222,21 @@ mod tests {
         assert!(!is_cancelled(&FbError::Other(
             "operation was cancelled".into()
         )));
+    }
+
+    #[test]
+    fn an_ended_attachment_is_told_from_other_errors() {
+        let said = |msg: &str| {
+            is_shut_down(&FbError::Sql {
+                msg: msg.into(),
+                code: -1,
+            })
+        };
+        assert!(said("connection shutdown\nKilled by database administrator."));
+        assert!(said("connection lost to database"));
+        assert!(said("database /data/a.fdb shutdown"));
+        assert!(!said("operation was cancelled"));
+        assert!(!said("Dynamic SQL Error\nconnection shutdown"));
     }
 
     /// A connected pair: the client's `FbStream` and the server's end.
