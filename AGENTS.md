@@ -43,6 +43,19 @@ must list Arc4: Firebird 5's default does).
   ends for the attachment's next call. `tests/firebird.rs` checks both, with the wire encrypted
   and not. The plugin's own transactions still wait at most `LOCK_TIMEOUT` seconds for a lock;
   a cancel stops the wait too.
+- **What a cancel leaves as it is** (SpelaionDB's SDB-881):
+  - An `EXECUTE BLOCK`, or a query of a procedure, that is cancelled in the user's transaction
+    says "cancelled", and what it had written stays there until the user rolls back. To undo it,
+    the plugin would have to add a savepoint of its own to every query of the user's.
+  - A connection that nobody waits for is closed 10 seconds after a cancel that gets no answer. A
+    statement queued behind the cancelled one then ends as a lost connection: SpelaionDB closes
+    the tab's statements with it, so it sends none.
+  - On Windows a read that waits ends only when the other end closes too, or when the system gives
+    the line up. Until then two threads and the connection stay, for each tab closed that way.
+    Another thread can only end that read by closing the socket under it, which needs `unsafe`.
+    The program ends without waiting for them.
+  - Not tried: a Firebird server on Windows, and how long Windows takes to give up a line that
+    was cut.
 - **No TLS**: Firebird has none. `require`, `verify-ca` and `verify-full` are refused; a tunnel
   is the way to TLS. No client certificate and no login as the operating system's user.
 - **Firebird 3 or later**: the catalog queries read `RDB$IDENTITY_TYPE` and `RDB$FUNCTIONS`.

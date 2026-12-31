@@ -257,20 +257,33 @@ mod tests {
     }
 
     /// On Windows, closing through a clone of a socket that was connected with a time limit, as
-    /// `open_socket` does, failed some times in a hundred.
+    /// `open_socket` does, failed a few times in a thousand: more when it was cloned at once, so
+    /// it is here before the other end accepts.
+    ///
+    /// The other end leaves a byte unread, so that it resets the connection as it goes. Closed the
+    /// usual way each one holds its port for two minutes, and Windows ran out of them.
     #[test]
     fn closing_never_fails() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        for round in 0..2000 {
+        for round in 0..3000 {
             let client = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
-            let (mut server, _) = listener.accept().unwrap();
-            let stream = FbStream::new(client, 64).unwrap();
+            let mut stream = FbStream::new(client, 64).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            stream.write_all(b"x").unwrap();
+            stream.flush().unwrap();
+            assert_eq!(server.peek(&mut [0; 8]).unwrap(), 1, "round {round}");
             if let Err(e) = stream.cancel_sender().close() {
                 panic!("round {round}: {e}");
             }
-            assert_eq!(server.read(&mut [0; 8]).unwrap(), 0, "round {round}");
         }
+    }
+
+    #[test]
+    fn closing_reaches_the_other_end() {
+        let (stream, mut server) = pair();
+        stream.cancel_sender().close().unwrap();
+        assert_eq!(server.read(&mut [0; 8]).unwrap(), 0);
     }
 
     #[test]

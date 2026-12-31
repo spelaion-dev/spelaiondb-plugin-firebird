@@ -12,8 +12,10 @@ this by hand, it comes with SpelaionDB.
   version 1.4. Experimental until SpelaionDB 1.0.
 - **Engine:** `firebird`, Firebird 3, 4 and 5, through rsfbclient's pure Rust client (patched:
   `vendor/rsfbclient-rust/PATCHED.md`). No fbclient library is needed.
-- **Cancel:** a running statement stops on cancel, with the wire encrypted or not. TLS is not
-  Firebird's: use an SSH tunnel.
+- **Cancel:** a running statement stops on cancel, with the wire encrypted or not. In a
+  transaction of yours, what an `EXECUTE BLOCK` or a procedure had already written stays until you
+  roll back.
+- **TLS:** Firebird has none: use an SSH tunnel.
 - **License:** Apache-2.0. The vendored client is MIT (`vendor/rsfbclient-rust/LICENSE`).
 
 ## Working on it
