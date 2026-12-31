@@ -264,7 +264,9 @@ impl Session {
                 drop_statement(&mut self.client, &mut stmt);
                 return self.finish(tr, own, kind, sql).map(|()| Ran::Control);
             }
-            _ => self.statement(tr, own, kind, &mut stmt, params, batch_size, events, work),
+            _ => self.statement(
+                tr, own, kind, sql, &mut stmt, params, batch_size, events, work,
+            ),
         };
         self.hold_cancel();
         drop_statement(&mut self.client, &mut stmt);
@@ -281,6 +283,7 @@ impl Session {
         mut tr: TrHandle,
         own: bool,
         kind: StmtType,
+        sql: &str,
         stmt: &mut rsfbclient_rust::StmtHandleData,
         params: Vec<String>,
         batch_size: usize,
@@ -323,8 +326,9 @@ impl Session {
             .execute_only(&mut tr, stmt, params)
             .map_err(map_error)?;
         // A `RETURNING` of several rows has changed them all by now. In a transaction of its own
-        // a cancel still undoes it.
-        let stays = self.changed(stmt)?.is_some_and(|rows| rows > 0) && !own;
+        // a cancel still undoes it. An `EXECUTE BLOCK` or a procedure that has changed some goes on
+        // working between its rows, so it can always be cancelled, whatever the server counts by now.
+        let stays = !own && changes_rows(sql) && self.changed(stmt)?.is_some_and(|rows| rows > 0);
         if !stays {
             self.allow_cancel();
         }
@@ -467,9 +471,24 @@ enum Ran {
 
 /// Whether a `COMMIT` or `ROLLBACK` the server prepared keeps its transaction (`RETAIN`,
 /// `RETAIN SNAPSHOT`).
-/// The word is looked for as a word, outside comments and quotes; the server already said
-/// the statement is a commit or a rollback, which has no other place for it.
+/// The server already said the statement is a commit or a rollback, which has no other place for
+/// the word.
 fn retaining(sql: &str) -> bool {
+    words(sql).iter().any(|w| w.eq_ignore_ascii_case("retain"))
+}
+
+/// Whether `sql` is an `INSERT`, `UPDATE`, `DELETE` or `MERGE`. The server calls one that returns
+/// several rows a select, as it does an `EXECUTE BLOCK` that returns them, so its first word says.
+fn changes_rows(sql: &str) -> bool {
+    words(sql).first().is_some_and(|first| {
+        ["insert", "update", "delete", "merge"]
+            .iter()
+            .any(|w| first.eq_ignore_ascii_case(w))
+    })
+}
+
+/// The words of `sql` outside comments and quotes.
+fn words(sql: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut chars = sql.chars().peekable();
@@ -512,7 +531,7 @@ fn retaining(sql: &str) -> bool {
     if !word.is_empty() {
         words.push(word);
     }
-    words.iter().any(|w| w.eq_ignore_ascii_case("retain"))
+    words
 }
 
 /// Frees a prepared statement. Its answer comes with the next call, as the protocol allows.
@@ -558,6 +577,26 @@ pub(crate) fn is_lost(e: &DriverError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_is_told_by_its_first_word() {
+        for sql in [
+            "INSERT INTO t SELECT 1 FROM u RETURNING id",
+            " -- a note\n update t SET a = 1 RETURNING a",
+            "/* execute block */DELETE FROM t RETURNING a",
+            "merge INTO t USING u ON t.a = u.a WHEN MATCHED THEN DELETE RETURNING t.a",
+        ] {
+            assert!(changes_rows(sql), "{sql}");
+        }
+        for sql in [
+            "/* insert */ EXECUTE BLOCK RETURNS (n INT) AS BEGIN INSERT INTO t VALUES (1); END",
+            "SELECT * FROM writes_and_returns",
+            "WITH \"update\" AS (SELECT 1 a FROM t) SELECT a FROM \"update\"",
+            "",
+        ] {
+            assert!(!changes_rows(sql), "{sql}");
+        }
+    }
 
     #[test]
     fn retain_is_read_as_a_word_outside_comments_and_quotes() {
