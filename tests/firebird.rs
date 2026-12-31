@@ -1113,6 +1113,34 @@ async fn a_write_that_has_run_in_the_users_transaction_never_says_it_was_cancell
     }
 }
 
+/// A block goes on working after its first row, so with rows changed and sent it can still be
+/// stopped. A write that returns rows cannot (the test before), and the server calls both a select.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_that_writes_and_returns_rows_stops_on_cancel_in_the_users_transaction() {
+    let _turn = TURN.lock().await;
+    for (label, server) in every_server() {
+        let c = connect(&server, false).await;
+        let c = c.as_ref();
+        let table = unique("BLOCK");
+        run(c, &format!("RECREATE TABLE {table} (ID INTEGER)")).await;
+        let block = format!(
+            "/* insert */ EXECUTE BLOCK RETURNS (N BIGINT) AS BEGIN \
+             INSERT INTO {table} VALUES (1); N = 1; SUSPEND; \
+             N = 0; WHILE (N < 100000000000) DO N = N + 1; SUSPEND; END"
+        );
+        run(c, "SET TRANSACTION").await;
+        let (ended, took) = cancelled_after(c, &block, Duration::from_millis(500)).await;
+        assert!(
+            matches!(ended, Err(DriverError::Cancelled)),
+            "{label}: {ended:?}"
+        );
+        assert!(took < Duration::from_secs(5), "{label}: {took:?}");
+        run(c, "ROLLBACK").await;
+        assert_eq!(count(c, &table).await, "0", "{label}");
+        run(c, &format!("DROP TABLE {table}")).await;
+    }
+}
+
 /// What a local port in front of the server without wire encryption does.
 #[derive(Clone, Copy, PartialEq)]
 enum Line {

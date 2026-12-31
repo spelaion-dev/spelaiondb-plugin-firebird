@@ -84,10 +84,12 @@ impl Driver for FirebirdDriver {
                 let paced = Arc::clone(&pace);
                 let canceller = Canceller::new(Box::new(move || {
                     let Some(sender) = &sender else { return };
-                    if waited.given_up() {
-                        // The thread's read ends, and the thread with it.
-                        sender.close();
-                    } else if paced.due() {
+                    // Closed, the thread's read ends sooner or later, and the thread with it. If it
+                    // could not be, the server is still asked to stop.
+                    if waited.given_up() && sender.close().is_ok() {
+                        return;
+                    }
+                    if paced.due() {
                         // A failed write is a lost connection, which the thread reports.
                         let _ = sender.cancel();
                     }

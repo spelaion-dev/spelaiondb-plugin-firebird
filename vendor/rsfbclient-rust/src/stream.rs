@@ -69,14 +69,17 @@ fn lock(writer: &Mutex<Writer>) -> MutexGuard<'_, Writer> {
 impl FbStream {
     /// Splits `socket` in its two halves; `buf_len` is the most read at a time.
     pub(crate) fn new(socket: TcpStream, buf_len: usize) -> io::Result<Self> {
-        let writer = socket.try_clone()?;
+        // The clone reads: the writing half closes the connection, and on Windows a clone's
+        // `shutdown` can say that the socket is not connected (10057) and leave it open, when it
+        // was connected with a time limit.
+        let reader = socket.try_clone()?;
         Ok(Self {
-            reader: socket,
+            reader,
             read_rc4: None,
             enc_buf: vec![0; buf_len].into_boxed_slice(),
             out: Vec::new(),
             writer: Arc::new(Mutex::new(Writer {
-                stream: writer,
+                stream: socket,
                 rc4: None,
                 enc: Vec::new(),
             })),
@@ -94,7 +97,7 @@ impl FbStream {
 
     /// Address of the server this stream is connected to
     pub(crate) fn peer_addr(&self) -> io::Result<SocketAddr> {
-        self.reader.peer_addr()
+        lock(&self.writer).stream.peer_addr()
     }
 
     /// A handle that sends `op_cancel` on this socket from any thread.
@@ -164,11 +167,11 @@ impl CancelSender {
         Ok(())
     }
 
-    /// Closes the connection under its own thread, whose read then ends as a lost connection.
-    /// Patched for SpelaionDB (PATCHED.md, 12).
-    pub fn close(&self) {
-        // One that is closed already is what was asked for.
-        let _ = lock(&self.writer).stream.shutdown(std::net::Shutdown::Both);
+    /// Closes the connection under its own thread, whose read then ends as a lost connection: at
+    /// once on Linux; on Windows when the other end closes too, or the system gives it up.
+    /// An error means that it may still be open. Patched for SpelaionDB (PATCHED.md, 12).
+    pub fn close(&self) -> io::Result<()> {
+        lock(&self.writer).stream.shutdown(std::net::Shutdown::Both)
     }
 }
 
@@ -200,7 +203,7 @@ pub fn is_cancelled(e: &FbError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::{net::TcpListener, time::Duration};
 
     #[test]
     fn a_cancelled_call_is_told_from_other_errors() {
@@ -251,6 +254,23 @@ mod tests {
         let mut got = vec![0; n];
         server.read_exact(&mut got).unwrap();
         got
+    }
+
+    /// On Windows, closing through a clone of a socket that was connected with a time limit, as
+    /// `open_socket` does, failed some times in a hundred.
+    #[test]
+    fn closing_never_fails() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        for round in 0..2000 {
+            let client = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            let stream = FbStream::new(client, 64).unwrap();
+            if let Err(e) = stream.cancel_sender().close() {
+                panic!("round {round}: {e}");
+            }
+            assert_eq!(server.read(&mut [0; 8]).unwrap(), 0, "round {round}");
+        }
     }
 
     #[test]
